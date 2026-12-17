@@ -43,6 +43,107 @@ export interface EvaluatedCursorState {
   assetId: CursorAssetID;
   clickRippleProgress: number | null; // 0..1 when click ripple is active
   clickKind: 'leftClick' | 'rightClick' | null;
+  /** Exact upstream CursorRenderGeometry.pressScale(elapsed) */
+  pressScale: number;
+}
+
+/**
+ * Exact 1:1 port of upstream `CursorRenderGeometry.pressScale(elapsed:)`:
+ * ease-out quad down to 0.82x over 80 ms, then easeOutBack (overshoot=1.2)
+ * back to 1.0x over 180 ms around the hotspot.
+ */
+export function evaluateCursorPressScale(elapsedSec: number): number {
+  const pressInDuration = 0.08;
+  const pressReleaseDuration = 0.18;
+  const pressDuration = pressInDuration + pressReleaseDuration;
+  const pressedScale = 0.82;
+  if (!Number.isFinite(elapsedSec) || elapsedSec < 0 || elapsedSec >= pressDuration) {
+    return 1;
+  }
+  const depth = 1 - pressedScale;
+  if (elapsedSec < pressInDuration) {
+    const p = elapsedSec / pressInDuration;
+    const eased = 1 - (1 - p) * (1 - p);
+    return 1 - depth * eased;
+  }
+  const p = (elapsedSec - pressInDuration) / pressReleaseDuration;
+  const overshoot = 1.2;
+  const q = p - 1;
+  const back = 1 + (overshoot + 1) * q * q * q + overshoot * q * q;
+  return pressedScale + depth * back;
+}
+
+export interface ProjectedScreenQuad {
+  topLeft: { x: number; y: number };
+  topRight: { x: number; y: number };
+  bottomRight: { x: number; y: number };
+  bottomLeft: { x: number; y: number };
+  projectLocal: (dx: number, dy: number) => { x: number; y: number };
+}
+
+/**
+ * Exact 1:1 port of upstream `ScreenProjection.project(rect:rotationX:rotationY:rotationZ:perspective:anchor:)`.
+ * Rotates around X, then Y, then Z from z=0, with cameraDistance = maxDim * 2 / max(depth, 0.0001)
+ * and denominator = max(cameraDistance - zAfterY, cameraDistance * 0.12).
+ */
+export function projectScreenQuad(
+  rect: { x: number; y: number; width: number; height: number },
+  rotationXDeg: number,
+  rotationYDeg: number,
+  rotationZDeg: number,
+  perspective: number,
+  anchor?: { x: number; y: number }
+): ProjectedScreenQuad {
+  const safeWidth = Math.max(rect.width, 0);
+  const safeHeight = Math.max(rect.height, 0);
+  const pivotX = anchor && Number.isFinite(anchor.x) ? anchor.x : rect.x + safeWidth / 2;
+  const pivotY = anchor && Number.isFinite(anchor.y) ? anchor.y : rect.y + safeHeight / 2;
+  const maximumDimension = Math.max(rect.width, rect.height, 1);
+  // Support both upstream normalized depth (0..2, default 0.65) and legacy pixel perspective (> 2)
+  const rawDepth = perspective > 2 ? (maximumDimension * 2) / perspective : perspective;
+  const depth = Math.min(Math.max(Number.isFinite(rawDepth) ? rawDepth : 0.65, 0), 2);
+  const cameraDistance = depth > 0 ? (maximumDimension * 2) / Math.max(depth, 0.0001) : Infinity;
+
+  const rx = (rotationXDeg * Math.PI) / 180;
+  const ry = (rotationYDeg * Math.PI) / 180;
+  const rz = (rotationZDeg * Math.PI) / 180;
+  const sinX = Math.sin(rx);
+  const cosX = Math.cos(rx);
+  const sinY = Math.sin(ry);
+  const cosY = Math.cos(ry);
+  const sinZ = Math.sin(rz);
+  const cosZ = Math.cos(rz);
+
+  const projectLocal = (x: number, y: number) => {
+    const xAfterX = x;
+    const yAfterX = y * cosX;
+    const zAfterX = y * sinX;
+
+    const xAfterY = xAfterX * cosY + zAfterX * sinY;
+    const yAfterY = yAfterX;
+    const zAfterY = -xAfterX * sinY + zAfterX * cosY;
+
+    const xAfterZ = xAfterY * cosZ - yAfterY * sinZ;
+    const yAfterZ = xAfterY * sinZ + yAfterY * cosZ;
+
+    let projectionScale = 1;
+    if (Number.isFinite(cameraDistance)) {
+      const denominator = Math.max(cameraDistance - zAfterY, cameraDistance * 0.12);
+      projectionScale = cameraDistance / denominator;
+    }
+    return {
+      x: pivotX + xAfterZ * projectionScale,
+      y: pivotY + yAfterZ * projectionScale,
+    };
+  };
+
+  return {
+    topLeft: projectLocal(rect.x - pivotX, rect.y - pivotY),
+    topRight: projectLocal(rect.x + safeWidth - pivotX, rect.y - pivotY),
+    bottomRight: projectLocal(rect.x + safeWidth - pivotX, rect.y + safeHeight - pivotY),
+    bottomLeft: projectLocal(rect.x - pivotX, rect.y + safeHeight - pivotY),
+    projectLocal,
+  };
 }
 
 const ADJACENCY_TOLERANCE = 1 / 120;
@@ -361,6 +462,7 @@ export function evaluateCursorAtOutputTime(
       assetId: 'arrow',
       clickRippleProgress: null,
       clickKind: null,
+      pressScale: 1,
     };
   }
 
@@ -386,9 +488,10 @@ export function evaluateCursorAtOutputTime(
     visible = false;
   }
 
-  // Click ripple feedback (0.45s decay)
+  // Click ripple feedback (0.45s decay) + exact upstream CursorRenderGeometry.pressScale
   let clickRippleProgress: number | null = null;
   let clickKind: 'leftClick' | 'rightClick' | null = null;
+  let pressScale = 1;
   const rippleDuration = 0.45;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
@@ -397,6 +500,7 @@ export function evaluateCursorAtOutputTime(
       if (dt >= 0 && dt <= rippleDuration) {
         clickRippleProgress = dt / rippleDuration;
         clickKind = ev.kind;
+        pressScale = evaluateCursorPressScale(dt);
         break;
       }
     }
@@ -408,6 +512,7 @@ export function evaluateCursorAtOutputTime(
     assetId: prev.cursorAssetID ?? 'arrow',
     clickRippleProgress,
     clickKind,
+    pressScale,
   };
 }
 
@@ -506,7 +611,9 @@ export function evaluateZoomAtTime(
 export function evaluateScreen3DAtTime(
   clips: ScreenMotionClip[],
   outputTime: number,
-  cursorPos: NormalizedPoint
+  cursorPos: NormalizedPoint,
+  segments: RecordingSegment[] = [],
+  pointerEvents: PointerEventRecord[] = []
 ): ScreenMotionState {
   const identity: ScreenMotionState = {
     position: { x: 0.5, y: 0.5 },
@@ -550,7 +657,27 @@ export function evaluateScreen3DAtTime(
 
   let rotX = active.target.rotationX;
   let rotY = active.target.rotationY;
-  const pos = active.origin === 'automatic' ? cursorPos : active.target.position;
+  // Exact upstream ScreenMotionClip.automaticFocusProxyClip() -> ProjectPointerTrack 120Hz spring + deadzone
+  let pos = active.target.position;
+  if (active.origin === 'automatic') {
+    if (segments.length > 0 && pointerEvents.length > 0) {
+      const proxyClip: ZoomAnimationClip = {
+        id: active.id,
+        startTime: active.startTime,
+        endTime: active.startTime + Math.max(active.duration, 0.01),
+        scale: Math.max(active.target.scale, 1.35),
+        focus: active.target.position,
+        origin: 'automatic',
+        paceMode: active.paceMode,
+        easing: active.easing,
+        enterDuration: active.paceMode === 'slowPush' ? active.duration : active.leadInDuration,
+        exitDuration: active.returnDuration,
+      };
+      pos = evaluateAutomaticCameraFocus(proxyClip, outputTime, segments, pointerEvents);
+    } else {
+      pos = cursorPos;
+    }
+  }
 
   if (active.origin === 'automatic' && active.dynamicTilt) {
     const delta = computeDynamicTiltDelta(pos);
@@ -582,7 +709,7 @@ export function evaluateCameraFrame(
   pointerEvents: PointerEventRecord[] = []
 ): EvaluatedCameraFrame {
   const zoom = evaluateZoomAtTime(zoomClips, outputTime, cursorPos, segments, pointerEvents);
-  const screen3D = evaluateScreen3DAtTime(screen3DClips, outputTime, cursorPos);
+  const screen3D = evaluateScreen3DAtTime(screen3DClips, outputTime, cursorPos, segments, pointerEvents);
 
   let openingScale = 1;
   let openingOffsetX = 0;

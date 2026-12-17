@@ -1,6 +1,7 @@
 import {
   evaluateCameraFrame,
   evaluateCursorAtOutputTime,
+  projectScreenQuad,
 } from '../core/motionEvaluator';
 import { mapOutputTimeToSource } from '../core/timelineMap';
 import type {
@@ -457,10 +458,7 @@ function drawCursorAndRipple(
 }
 
 /**
- * True perspective foreshortening projection for Canvas2D:
- * slices the rendered screen card into vertical strips (for yaw) with per-strip depth
- * scaling z = 1 / (1 - x_norm * sin(yaw) * perspective) so the near edge genuinely grows
- * larger and the far edge shrinks with authentic 3D trapezoidal perspective.
+ * Exact 1:1 upstream `ScreenProjection.project` quad evaluation for Canvas2D.
  */
 function computePerspectiveQuad(
   cardX: number,
@@ -471,36 +469,28 @@ function computePerspectiveQuad(
   pitchRad: number,
   perspective: number
 ) {
-  const pFactor = Math.max(0.2, Math.min(1.2, perspective)) * 0.42;
-  const cosYaw = Math.max(0.55, Math.cos(yawRad));
-  const sinYaw = Math.sin(yawRad);
-  const sinPitch = Math.sin(pitchRad);
-  const cosPitch = Math.max(0.76, Math.cos(pitchRad));
-  const projW = cardW * cosYaw;
-  const startX = cardX + (cardW - projW) / 2;
-
-  const evalEdge = (u: number) => {
-    const depthScale = 1 / Math.max(0.65, 1 - u * sinYaw * pFactor * 1.85);
-    const h = cardH * depthScale * cosPitch;
-    const y = cardY + (cardH - h) / 2 + u * sinPitch * cardH * 0.14;
-    return { yTop: y, yBot: y + h };
-  };
-  const left = evalEdge(-0.5);
-  const right = evalEdge(0.5);
+  const pitchDeg = (pitchRad * 180) / Math.PI;
+  const yawDeg = (yawRad * 180) / Math.PI;
+  const q = projectScreenQuad(
+    { x: cardX, y: cardY, width: cardW, height: cardH },
+    pitchDeg,
+    yawDeg,
+    0,
+    perspective
+  );
   return {
-    startX,
-    projW,
-    pFactor,
-    sinYaw,
-    sinPitch,
-    cosPitch,
-    tl: { x: startX, y: left.yTop },
-    tr: { x: startX + projW, y: right.yTop },
-    br: { x: startX + projW, y: right.yBot },
-    bl: { x: startX, y: left.yBot },
+    tl: q.topLeft,
+    tr: q.topRight,
+    br: q.bottomRight,
+    bl: q.bottomLeft,
+    projectLocal: q.projectLocal,
   };
 }
 
+/**
+ * Renders the 3D screen card by projecting every vertical strip directly through
+ * upstream `ScreenProjection.project` (X -> Y -> Z Euler + exact cameraDistance).
+ */
 function drawPerspectiveCard(
   ctx: CanvasRenderingContext2D,
   cardSurface: HTMLCanvasElement,
@@ -515,29 +505,41 @@ function drawPerspectiveCard(
   const slices = 48;
   const srcSliceW = cardSurface.width / slices;
   const q = computePerspectiveQuad(cardX, cardY, cardW, cardH, yawRad, pitchRad, perspective);
-  const dstSliceW = q.projW / slices;
+  const halfW = cardW / 2;
+  const halfH = cardH / 2;
 
   ctx.save();
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   for (let i = 0; i < slices; i++) {
-    const u0 = (i + 0.5) / slices - 0.5;
-    const depthScale = 1 / Math.max(0.65, 1 - u0 * q.sinYaw * q.pFactor * 1.85);
-    const sliceH = cardH * depthScale * q.cosPitch;
-    const sliceY = cardY + (cardH - sliceH) / 2 + u0 * q.sinPitch * cardH * 0.14;
-    const sliceX = q.startX + i * dstSliceW;
+    const u0 = i / slices;
+    const u1 = (i + 1) / slices;
+    const lx0 = u0 * cardW - halfW;
+    const lx1 = u1 * cardW - halfW;
+    const pTop0 = q.projectLocal(lx0, -halfH);
+    const pTop1 = q.projectLocal(lx1, -halfH);
+    const pBot0 = q.projectLocal(lx0, halfH);
 
+    // Exact affine basis mapping [0, srcSliceW] x [0, cardSurface.height] -> projected strip
+    const dxX = (pTop1.x - pTop0.x) / srcSliceW;
+    const dyX = (pTop1.y - pTop0.y) / srcSliceW;
+    const dxY = (pBot0.x - pTop0.x) / cardSurface.height;
+    const dyY = (pBot0.y - pTop0.y) / cardSurface.height;
+
+    ctx.save();
+    ctx.transform(dxX, dyX, dxY, dyY, pTop0.x, pTop0.y);
     ctx.drawImage(
       cardSurface,
       i * srcSliceW,
       0,
-      Math.min(srcSliceW + 0.8, cardSurface.width - i * srcSliceW),
+      Math.min(srcSliceW + 0.9, cardSurface.width - i * srcSliceW),
       cardSurface.height,
-      sliceX,
-      sliceY,
-      dstSliceW + 0.9,
-      sliceH
+      0,
+      0,
+      srcSliceW + 0.9,
+      cardSurface.height
     );
+    ctx.restore();
   }
   ctx.restore();
 }
@@ -725,7 +727,7 @@ export function renderCompositeFrame(
         targetCtx,
         px,
         py,
-        appearance.cursorScale * (height / 720),
+        appearance.cursorScale * (height / 720) * (appearance.clickFeedback ? cursorState.pressScale : 1),
         appearance.cursorStyle,
         cursorState.clickRippleProgress,
         appearance.clickFeedback

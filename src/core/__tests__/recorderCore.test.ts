@@ -14,6 +14,8 @@ import {
   computeZoomViewportTransform,
   evaluateAutomaticCameraFocus,
   evaluateCursorAtOutputTime,
+  evaluateCursorPressScale,
+  projectScreenQuad,
   evaluateScreen3DAtTime,
   evaluateZoomAtTime,
 } from '../motionEvaluator';
@@ -280,5 +282,23 @@ describe('RecorderCore ported math & assertions', () => {
     expect(getSpecialistGuide('口播剪辑').source).toBe('Skill-SpeechCut.md');
     expect(getSpecialistGuide('字幕').source).toBe('Skill-Subtitles.md');
     expect(getSpecialistGuide('动效包装').source).toBe('Skill-MotionPackaging.md');
+  });
+
+  it('matches upstream ScreenProjection.project and CursorRenderGeometry.pressScale', () => {
+    // CursorRenderGeometry.pressScale: 1 at t=0, 0.82 at t=0.08, slight overshoot near release, 1 after 0.26
+    expect(evaluateCursorPressScale(0)).toBeCloseTo(1, 5);
+    expect(evaluateCursorPressScale(0.08)).toBeCloseTo(0.82, 5);
+    expect(evaluateCursorPressScale(0.26)).toBeCloseTo(1, 5);
+
+    // ScreenProjection.project: unrotated card returns exact rect corners; positive yaw brings right edge closer
+    const flat = projectScreenQuad({ x: 100, y: 50, width: 800, height: 450 }, 0, 0, 0, 0.65);
+    expect(flat.topLeft.x).toBeCloseTo(100, 5);
+    expect(flat.bottomRight.x).toBeCloseTo(900, 5);
+    expect(flat.bottomRight.y).toBeCloseTo(500, 5);
+
+    const tilted = projectScreenQuad({ x: 100, y: 50, width: 800, height: 450 }, 6, -12, 0, 0.65);
+    const leftHeight = tilted.bottomLeft.y - tilted.topLeft.y;
+    const rightHeight = tilted.bottomRight.y - tilted.topRight.y;
+    expect(rightHeight).toBeGreaterThan(leftHeight);
   });
 });
