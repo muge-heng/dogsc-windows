@@ -45,6 +45,108 @@ export interface EvaluatedCursorState {
   clickKind: 'leftClick' | 'rightClick' | null;
   /** Exact upstream CursorRenderGeometry.pressScale(elapsed) */
   pressScale: number;
+  /** Exact upstream PointerTrack.cursorRotationRadians (hotspot-anchored body swing) */
+  rotationRadians: number;
+}
+
+export interface ClickRippleGeometryFrame {
+  primaryDiameter: number;
+  primaryLineWidth: number;
+  primaryOpacity: number;
+  primaryGlowRadius: number;
+  secondaryDiameter: number;
+  secondaryOpacity: number;
+  secondaryGlowRadius: number;
+}
+
+/**
+ * Exact 1:1 port of upstream `CursorRenderGeometry.clickGeometry(style: .ripple, ...)`
+ * (`Sources/RecorderCore/CursorRenderGeometry.swift` lines 213-248).
+ */
+export function evaluateClickRippleGeometry(
+  progress: number,
+  baseHeight: number,
+  opacityMultiplier = 0.8,
+  scaleMultiplier = 1.0
+): ClickRippleGeometryFrame | null {
+  if (!Number.isFinite(progress) || progress < 0 || progress > 1 || baseHeight <= 0) {
+    return null;
+  }
+  const userScale = Math.min(Math.max(scaleMultiplier, 0.4), 3.0);
+  const userOpacity = Math.min(Math.max(opacityMultiplier, 0.05), 1.0);
+  const scaledHeight = baseHeight * userScale;
+
+  const e = 1.0 - Math.pow(1.0 - progress, 3.0);
+  const primaryDiameter = scaledHeight * (0.45 + 1.45 * e);
+  const primaryLineWidth = Math.max(scaledHeight * (0.075 - 0.04 * progress), 1.2);
+  const primaryOpacity = Math.max(userOpacity * 0.95 * (1.0 - Math.pow(progress, 1.3)), 0);
+  const primaryGlowRadius = scaledHeight * 0.1 * (1.0 - progress);
+
+  let secondaryDiameter = 0;
+  let secondaryOpacity = 0;
+  let secondaryGlowRadius = 0;
+  if (progress < 0.35) {
+    const dotP = progress / 0.35;
+    secondaryDiameter = scaledHeight * 0.28 * (1.0 - dotP);
+    secondaryOpacity = Math.max(userOpacity * 0.85 * (1.0 - dotP), 0);
+    secondaryGlowRadius = scaledHeight * 0.08 * (1.0 - dotP);
+  }
+  return {
+    primaryDiameter,
+    primaryLineWidth,
+    primaryOpacity,
+    primaryGlowRadius,
+    secondaryDiameter,
+    secondaryOpacity,
+    secondaryGlowRadius,
+  };
+}
+
+/**
+ * Exact 1:1 port of upstream `PointerTrack.cursorRotationRadians` (.smooth preset, strength=2.0)
+ * (`Sources/RecorderCore/PointerTrack.swift` lines 219-303).
+ */
+export function evaluateCursorRotationRadians(
+  outputTime: number,
+  currentLocation: NormalizedPoint,
+  lowerEventTime: number,
+  smoothSamples: TimedFocusSample[],
+  fallbackLocation: NormalizedPoint,
+  strength = 2.0
+): number {
+  const boundedStrength = Math.min(Math.max(strength, 2), 4);
+  const sampleWindow = 0.08;
+  const maximumDegrees = 9;
+  const previousVelocityWeight = 0.38;
+  const responseSpan = 0.18;
+
+  if (smoothSamples.length === 0 || outputTime - sampleWindow * 2 < smoothSamples[0].time) {
+    return 0;
+  }
+  const previous = interpolateTimedSamples(outputTime - sampleWindow, smoothSamples, fallbackLocation);
+  const older = interpolateTimedSamples(outputTime - sampleWindow * 2, smoothSamples, fallbackLocation);
+
+  const recentVx = (currentLocation.x - previous.x) / sampleWindow;
+  const recentVy = (currentLocation.y - previous.y) / sampleWindow;
+  const prevVx = (previous.x - older.x) / sampleWindow;
+  const prevVy = (previous.y - older.y) / sampleWindow;
+
+  const vx = recentVx * (1 - previousVelocityWeight) + prevVx * previousVelocityWeight;
+  const vy = recentVy * (1 - previousVelocityWeight) + prevVy * previousVelocityWeight;
+  const speed = Math.hypot(vx, vy);
+
+  const responseGain = Math.max(boundedStrength, 0.25);
+  const stationaryThreshold = 0.006 / responseGain;
+  if (!Number.isFinite(speed) || speed <= stationaryThreshold) return 0;
+
+  const inverseSpeed = 1 / Math.max(speed, 1e-6);
+  const trailingTorque = Math.min(Math.max(((vx - vy) * inverseSpeed) / Math.SQRT2, -1), 1);
+  const response = Math.min(Math.max((speed - stationaryThreshold) / (responseSpan / responseGain), 0), 1);
+  const smoothResponse = response * response * (3 - 2 * response);
+  const idleDecay = Math.min(Math.max(1 - Math.max(outputTime - lowerEventTime, 0) / 0.18, 0), 1);
+  const amplitudeScale = 0.35 + 0.65 * boundedStrength;
+  const degrees = -maximumDegrees * amplitudeScale * smoothResponse * trailingTorque * idleDecay;
+  return (degrees * Math.PI) / 180;
 }
 
 /**
@@ -463,6 +565,7 @@ export function evaluateCursorAtOutputTime(
       clickRippleProgress: null,
       clickKind: null,
       pressScale: 1,
+      rotationRadians: 0,
     };
   }
 
@@ -484,15 +587,16 @@ export function evaluateCursorAtOutputTime(
   }
 
   let visible = true;
-  if (hideIdleCursor && outputTime - prev.time > 2.2) {
+  // Exact upstream CursorStyle.idleDelay default = 1.2s
+  if (hideIdleCursor && outputTime - prev.time > 1.2) {
     visible = false;
   }
 
-  // Click ripple feedback (0.45s decay) + exact upstream CursorRenderGeometry.pressScale
+  // Exact upstream CursorClickEffectStyle.ripple.duration = 0.36s + CursorRenderGeometry.pressScale
   let clickRippleProgress: number | null = null;
   let clickKind: 'leftClick' | 'rightClick' | null = null;
   let pressScale = 1;
-  const rippleDuration = 0.45;
+  const rippleDuration = 0.36;
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i];
     if (ev.kind === 'leftClick' || ev.kind === 'rightClick') {
@@ -506,6 +610,15 @@ export function evaluateCursorAtOutputTime(
     }
   }
 
+  const rotationRadians = evaluateCursorRotationRadians(
+    outputTime,
+    position,
+    prev.time,
+    smoothSamples,
+    events[0].location,
+    2.0
+  );
+
   return {
     visible,
     position,
@@ -513,6 +626,7 @@ export function evaluateCursorAtOutputTime(
     clickRippleProgress,
     clickKind,
     pressScale,
+    rotationRadians,
   };
 }
 

@@ -1,5 +1,6 @@
 import {
   evaluateCameraFrame,
+  evaluateClickRippleGeometry,
   evaluateCursorAtOutputTime,
   projectScreenQuad,
 } from '../core/motionEvaluator';
@@ -404,25 +405,46 @@ function drawCursorAndRipple(
   scale: number,
   style: SceneAppearance['cursorStyle'],
   rippleProgress: number | null,
-  clickFeedback: boolean
+  clickFeedback: boolean,
+  rotationRadians = 0,
+  canvasShortEdge = 1080,
+  styleSize = 1.25
 ) {
+  // Exact upstream CursorRenderGeometry.layout canonical referenceHeight (44 / 1080)
+  const referenceHeight = Math.max(
+    (canvasShortEdge * 44) / 1080 * Math.min(Math.max(styleSize, 0.25), 6),
+    1
+  );
   if (clickFeedback && rippleProgress !== null) {
-    const r = 10 + rippleProgress * 36 * scale;
-    const alpha = Math.max(0, 1 - rippleProgress);
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(196, 99, 63, ${(alpha * 0.85).toFixed(3)})`;
-    ctx.lineWidth = 2.5 * scale;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * 0.55, 0, Math.PI * 2);
-    ctx.fillStyle = `rgba(196, 99, 63, ${(alpha * 0.24).toFixed(3)})`;
-    ctx.fill();
+    const g = evaluateClickRippleGeometry(rippleProgress, referenceHeight, 0.8, 1.0);
+    if (g) {
+      ctx.save();
+      if (g.primaryOpacity > 0.001 && g.primaryDiameter > 0) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, g.primaryDiameter / 2, 0, Math.PI * 2);
+        ctx.shadowColor = `rgba(196, 99, 63, ${(g.primaryOpacity * 0.6).toFixed(3)})`;
+        ctx.shadowBlur = g.primaryGlowRadius;
+        ctx.strokeStyle = `rgba(196, 99, 63, ${g.primaryOpacity.toFixed(3)})`;
+        ctx.lineWidth = g.primaryLineWidth;
+        ctx.stroke();
+      }
+      if (g.secondaryOpacity > 0.001 && g.secondaryDiameter > 0) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, g.secondaryDiameter / 2, 0, Math.PI * 2);
+        ctx.shadowColor = `rgba(196, 99, 63, ${(g.secondaryOpacity * 0.6).toFixed(3)})`;
+        ctx.shadowBlur = g.secondaryGlowRadius;
+        ctx.fillStyle = `rgba(196, 99, 63, ${g.secondaryOpacity.toFixed(3)})`;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
   }
 
   ctx.save();
   ctx.translate(cx, cy);
+  if (Math.abs(rotationRadians) > 0.0001) {
+    ctx.rotate(rotationRadians);
+  }
   ctx.scale(scale, scale);
 
   if (style === 'minimal-ring') {
@@ -730,7 +752,10 @@ export function renderCompositeFrame(
         appearance.cursorScale * (height / 720) * (appearance.clickFeedback ? cursorState.pressScale : 1),
         appearance.cursorStyle,
         cursorState.clickRippleProgress,
-        appearance.clickFeedback
+        appearance.clickFeedback,
+        cursorState.rotationRadians,
+        Math.min(width, height),
+        appearance.cursorScale
       );
     }
 

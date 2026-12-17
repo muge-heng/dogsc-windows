@@ -116,7 +116,7 @@ export function splitSegmentAtOutputTime(
   if (!hit) return segments;
 
   const { segment, sourceTime, segmentIndex } = hit;
-  const minPiece = 0.15;
+  const minPiece = 0.16;
   if (segment.isFreezeFrame) return segments;
 
   const leftDur = sourceTime - segment.sourceStart;

@@ -13,6 +13,7 @@ import {
   computeDynamicTiltDelta,
   computeZoomViewportTransform,
   evaluateAutomaticCameraFocus,
+  evaluateClickRippleGeometry,
   evaluateCursorAtOutputTime,
   evaluateCursorPressScale,
   projectScreenQuad,
@@ -300,5 +301,28 @@ describe('RecorderCore ported math & assertions', () => {
     const leftHeight = tilted.bottomLeft.y - tilted.topLeft.y;
     const rightHeight = tilted.bottomRight.y - tilted.topRight.y;
     expect(rightHeight).toBeGreaterThan(leftHeight);
+  });
+
+  it('matches upstream CursorRenderGeometry.clickGeometry (.ripple) and cursor motion tilt', () => {
+    const gStart = evaluateClickRippleGeometry(0, 44, 0.8, 1.0)!;
+    expect(gStart.primaryDiameter).toBeCloseTo(44 * 0.45, 5);
+    expect(gStart.secondaryDiameter).toBeCloseTo(44 * 0.28, 5);
+    const gMid = evaluateClickRippleGeometry(0.5, 44, 0.8, 1.0)!;
+    expect(gMid.secondaryDiameter).toBe(0);
+    expect(gMid.primaryDiameter).toBeGreaterThan(gStart.primaryDiameter);
+
+    const segs: RecordingSegment[] = [
+      { id: 's1', sourceId: 'src', label: '1', sourceStart: 0, sourceDuration: 3, playbackRate: 1, isFreezeFrame: false },
+    ];
+    const events: PointerEventRecord[] = [
+      { time: 0.0, kind: 'move', location: { x: 0.1, y: 0.5 } },
+      { time: 0.1, kind: 'move', location: { x: 0.25, y: 0.5 } },
+      { time: 0.2, kind: 'move', location: { x: 0.4, y: 0.5 } },
+      { time: 0.3, kind: 'move', location: { x: 0.55, y: 0.5 } },
+      { time: 0.4, kind: 'move', location: { x: 0.7, y: 0.5 } },
+      { time: 0.5, kind: 'move', location: { x: 0.85, y: 0.5 } },
+    ];
+    const moving = evaluateCursorAtOutputTime(segs, events, 0.45, false);
+    expect(Math.abs(moving.rotationRadians)).toBeGreaterThan(0.01);
   });
 });
