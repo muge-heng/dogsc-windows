@@ -472,14 +472,13 @@ pub fn run() {
             // Auto-start local MCP bridge (127.0.0.1:41739) so Claude Code / Codex / Antigravity CLI can connect immediately
             {
                 let app_handle = app.handle().clone();
-                let state = app.state::<AppState>();
-                if let Ok(mut guard) = state.mcp_server.lock() {
+                if let Ok(mut guard) = app.state::<AppState>().mcp_server.lock() {
                     if guard.is_none() {
                         if let Ok(srv) = mcp_server::McpServerHandle::start(app_handle) {
                             *guard = Some(srv);
                         }
                     }
-                }
+                };
             }
             // Background Win32 global hotkey watcher (Ctrl+Alt+R toggles recording from any app)
             #[cfg(target_os = "windows")]
