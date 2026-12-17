@@ -1,0 +1,132 @@
+/* 1:1 Design Tokens ported from laogou717/dogsc EditorDesignTokens.swift & docs/design-system.md */
+
+@font-face {
+  font-family: "AlibabaPuHuiTi";
+  src: url("/fonts/AlibabaPuHuiTi-3-55-Regular.otf") format("opentype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "AlibabaPuHuiTi";
+  src: url("/fonts/AlibabaPuHuiTi-3-65-Medium.otf") format("opentype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "AlibabaPuHuiTi";
+  src: url("/fonts/AlibabaPuHuiTi-3-75-SemiBold.otf") format("opentype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root,
+[data-theme="light"] {
+  --bg-deep: #f2f2f0;
+  --panel-surface: #fafaf9;
+  --panel-raised: #ffffff;
+  --accent: #c4633f;
+  --accent-hover: #b25533;
+  --on-accent-fill: #ffffff;
+  --ink: #1c1c1b;
+  --on-ink: #fafaf9;
+  --text-primary: #1c1c1b;
+  --text-secondary: #585754;
+  --text-tertiary: #6f6e6b;
+  --destructive: #b4402c;
+  --amber: #d9943d;
+  --success: #4f8a5c;
+  --recording: #d9473b;
+
+  --control-well: rgba(28, 28, 27, 0.05);
+  --hover-wash: rgba(28, 28, 27, 0.07);
+  --pressed-wash: rgba(28, 28, 27, 0.12);
+  --selection-wash: rgba(28, 28, 27, 0.08);
+  --hairline: rgba(28, 28, 27, 0.085);
+  --card-fill: rgba(28, 28, 27, 0.035);
+  --segment-thumb: #ffffff;
+  --slider-rail: rgba(28, 28, 27, 0.1);
+  --slider-thumb: #ffffff;
+
+  /* Track soft tints matching DogSC official screenshots */
+  --track-subtitle-bg: #ebebe8;
+  --track-subtitle-border: rgba(28, 28, 27, 0.12);
+  --track-motion-bg: #ebe8f5;
+  --track-motion-border: #8b7bc7;
+  --track-zoom-bg: #eaeee5;
+  --track-zoom-border: #97a885;
+  --track-3d-bg: #f3eadc;
+  --track-3d-border: #cfa46e;
+  --track-mask-bg: #e4eef4;
+  --track-mask-border: #6f9cb8;
+
+  --shadow-thumb: 0 0.5px 1.5px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(28, 28, 27, 0.06);
+  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.07), 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-floating: 0 14px 36px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.08);
+
+  --radius-mark: 4px;
+  --radius-control: 6px;
+  --radius-row: 8px;
+  --radius-card: 10px;
+  --radius-floating: 12px;
+
+  --motion-micro: 80ms ease-out;
+  --motion-snappy: 100ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-standard: 140ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-panel: 175ms cubic-bezier(0.22, 0.72, 0.12, 1);
+  --motion-canvas: 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-theme="dark"] {
+  --bg-deep: #1b1b1a;
+  --panel-surface: #232322;
+  --panel-raised: #2d2d2b;
+  --accent: #da7a52;
+  --accent-hover: #e58860;
+  --on-accent-fill: #1b1b1a;
+  --ink: #ecece9;
+  --on-ink: #1b1b1a;
+  --text-primary: #ecece9;
+  --text-secondary: #bebdb9;
+  --text-tertiary: #9e9d98;
+  --destructive: #e0705b;
+  --amber: #e2a24f;
+  --success: #5ea36d;
+  --recording: #e6594d;
+
+  --control-well: rgba(236, 236, 233, 0.06);
+  --hover-wash: rgba(236, 236, 233, 0.085);
+  --pressed-wash: rgba(236, 236, 233, 0.14);
+  --selection-wash: rgba(236, 236, 233, 0.1);
+  --hairline: rgba(236, 236, 233, 0.09);
+  --card-fill: rgba(236, 236, 233, 0.045);
+  --segment-thumb: #3a3a38;
+  --slider-rail: rgba(236, 236, 233, 0.14);
+  --slider-thumb: #f3f3f1;
+
+  --track-subtitle-bg: #2e2e2c;
+  --track-subtitle-border: rgba(236, 236, 233, 0.14);
+  --track-motion-bg: #2d293a;
+  --track-motion-border: #8d7cc9;
+  --track-zoom-bg: #293026;
+  --track-zoom-border: #7c9368;
+  --track-3d-bg: #362e23;
+  --track-3d-border: #b88c56;
+  --track-mask-bg: #243038;
+  --track-mask-border: #5f8eab;
+
+  --shadow-thumb: 0 1px 2px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --shadow-card: 0 8px 24px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-floating: 0 18px 44px rgba(0, 0, 0, 0.58), 0 2px 8px rgba(0, 0, 0, 0.45);
+}
+
+[data-reduce-motion="true"] *,
+[data-reduce-motion="true"] *::before,
+[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  transition-duration: 0.01ms !important;
+}

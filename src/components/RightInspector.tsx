@@ -1,0 +1,501 @@
+import React from 'react';
+import type {
+  BackgroundStyleKind,
+  OpeningTransitionKind,
+  WindowMockupKind,
+} from '../core/types';
+import type { EditorStore } from '../store/editorStore';
+import { IconCube3D, IconTrash, IconZoomIn } from './Icons';
+
+interface RightInspectorProps {
+  store: EditorStore;
+}
+
+export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
+  const { appearance } = store.project;
+  const selectedMotion =
+    store.selection.kind === 'motion'
+      ? store.project.htmlMotions.find((m) => m.id === store.selection.id)
+      : undefined;
+  const selectedZoom =
+    store.selection.kind === 'zoom'
+      ? store.project.zoomClips.find((z) => z.id === store.selection.id)
+      : undefined;
+  const selected3D =
+    store.selection.kind === 'screen3d'
+      ? store.project.screen3DClips.find((c) => c.id === store.selection.id)
+      : undefined;
+  const selectedSeg =
+    store.selection.kind === 'segment'
+      ? store.project.segments.find((s) => s.id === store.selection.id)
+      : undefined;
+
+  if (selectedMotion) {
+    return (
+      <aside className="right-inspector">
+        <div className="inspector-header">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <div className="inspector-title">动效 · {selectedMotion.name}</div>
+              <div className="inspector-subtitle">可直接点击画布文字或在此精细调整</div>
+            </div>
+            <button className="icon-btn" onClick={store.deleteSelectedItem} title="删除动效">
+              <IconTrash size={14} />
+            </button>
+          </div>
+        </div>
+        <div className="inspector-scroll">
+          <div className="inspector-section">
+            <div className="section-label">画面元素</div>
+            <div className="control-row">
+              <span className="control-label">角标</span>
+              <input
+                className="text-field"
+                style={{ width: 145 }}
+                value={selectedMotion.badgeText}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { badgeText: e.target.value })}
+              />
+            </div>
+            <div className="control-row">
+              <span className="control-label">主标题</span>
+              <input
+                className="text-field"
+                style={{ width: 145 }}
+                value={selectedMotion.titleText}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { titleText: e.target.value })}
+              />
+            </div>
+            <div className="control-row">
+              <span className="control-label">副标题</span>
+              <input
+                className="text-field"
+                style={{ width: 145 }}
+                value={selectedMotion.subtitleText}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { subtitleText: e.target.value })}
+              />
+            </div>
+          </div>
+
+          <div className="inspector-section">
+            <div className="section-label">布局与外观</div>
+            <div className="control-row">
+              <span className="control-label">水平位置</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={10}
+                max={90}
+                value={selectedMotion.x}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { x: Number(e.target.value) })}
+              />
+              <span className="control-value tabular">{selectedMotion.x}%</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">垂直位置</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={10}
+                max={90}
+                value={selectedMotion.y}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { y: Number(e.target.value) })}
+              />
+              <span className="control-value tabular">{selectedMotion.y}%</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">大小</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={60}
+                max={180}
+                value={selectedMotion.scale}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { scale: Number(e.target.value) })}
+              />
+              <span className="control-value tabular">{selectedMotion.scale}%</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">不透明度</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={15}
+                max={100}
+                value={selectedMotion.opacity}
+                onChange={(e) => store.updateHtmlMotion(selectedMotion.id, { opacity: Number(e.target.value) })}
+              />
+              <span className="control-value tabular">{selectedMotion.opacity}%</span>
+            </div>
+          </div>
+
+          <button
+            className="pill-btn"
+            onClick={() => store.setSelection({ kind: 'none', id: null })}
+          >
+            返回全片设置
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  if (selectedZoom) {
+    return (
+      <aside className="right-inspector">
+        <div className="inspector-header">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <div className="inspector-title">运镜缩放</div>
+              <div className="inspector-subtitle tabular">
+                {selectedZoom.startTime.toFixed(2)}s - {selectedZoom.endTime.toFixed(2)}s
+              </div>
+            </div>
+            <button className="icon-btn" onClick={store.deleteSelectedItem} title="删除缩放段">
+              <IconTrash size={14} />
+            </button>
+          </div>
+        </div>
+        <div className="inspector-scroll">
+          <div className="inspector-section">
+            <div className="control-row">
+              <span className="control-label">放大倍率</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={1.1}
+                max={2.8}
+                step={0.05}
+                value={selectedZoom.scale}
+                onChange={(e) =>
+                  store.updateZoomClip(selectedZoom.id, { scale: Number(e.target.value) })
+                }
+              />
+              <span className="control-value tabular">{selectedZoom.scale.toFixed(2)}x</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">推进模式</span>
+              <div className="chip-row">
+                <button
+                  className={`chip-btn ${selectedZoom.paceMode === 'hold' ? 'active' : ''}`}
+                  onClick={() => store.updateZoomClip(selectedZoom.id, { paceMode: 'hold' })}
+                >
+                  定格聚焦
+                </button>
+                <button
+                  className={`chip-btn ${selectedZoom.paceMode === 'slowPush' ? 'active' : ''}`}
+                  onClick={() => store.updateZoomClip(selectedZoom.id, { paceMode: 'slowPush' })}
+                >
+                  缓缓推进
+                </button>
+              </div>
+            </div>
+            <div className="control-row">
+              <span className="control-label">缓动曲线</span>
+              <select
+                className="chip-btn"
+                value={selectedZoom.easing}
+                onChange={(e) =>
+                  store.updateZoomClip(selectedZoom.id, {
+                    easing: e.target.value as typeof selectedZoom.easing,
+                  })
+                }
+              >
+                <option value="spring">弹簧</option>
+                <option value="cubic">三次方缓动</option>
+                <option value="quintic">五次平滑</option>
+                <option value="linear">线性</option>
+              </select>
+            </div>
+          </div>
+          <button
+            className="pill-btn"
+            onClick={() => store.setSelection({ kind: 'none', id: null })}
+          >
+            返回全片设置
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  if (selected3D) {
+    return (
+      <aside className="right-inspector">
+        <div className="inspector-header">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <div className="inspector-title">屏幕 3D 运镜</div>
+              <div className="inspector-subtitle tabular">
+                {selected3D.startTime.toFixed(2)}s · 时长 {selected3D.duration.toFixed(2)}s
+              </div>
+            </div>
+            <button className="icon-btn" onClick={store.deleteSelectedItem} title="删除 3D 段">
+              <IconTrash size={14} />
+            </button>
+          </div>
+        </div>
+        <div className="inspector-scroll">
+          <div className="inspector-section">
+            <div className="control-row">
+              <span className="control-label">水平偏航 (Yaw)</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={-30}
+                max={30}
+                value={selected3D.target.rotationY}
+                onChange={(e) =>
+                  store.updateScreen3DClip(selected3D.id, {
+                    target: { ...selected3D.target, rotationY: Number(e.target.value) },
+                  })
+                }
+              />
+              <span className="control-value tabular">{selected3D.target.rotationY}°</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">垂直俯仰 (Pitch)</span>
+              <input
+                type="range"
+                className="range-slider"
+                min={-24}
+                max={24}
+                value={selected3D.target.rotationX}
+                onChange={(e) =>
+                  store.updateScreen3DClip(selected3D.id, {
+                    target: { ...selected3D.target, rotationX: Number(e.target.value) },
+                  })
+                }
+              />
+              <span className="control-value tabular">{selected3D.target.rotationX}°</span>
+            </div>
+            <div className="control-row">
+              <span className="control-label">跟随光标动态微倾</span>
+              <button
+                className={`switch-btn ${selected3D.dynamicTilt ? 'on' : ''}`}
+                onClick={() =>
+                  store.updateScreen3DClip(selected3D.id, { dynamicTilt: !selected3D.dynamicTilt })
+                }
+              />
+            </div>
+          </div>
+          <button
+            className="pill-btn"
+            onClick={() => store.setSelection({ kind: 'none', id: null })}
+          >
+            返回全片设置
+          </button>
+        </div>
+      </aside>
+    );
+  }
+
+  const backgrounds: { id: BackgroundStyleKind; label: string }[] = [
+    { id: 'fluid-ocean', label: '流体深海' },
+    { id: 'warm-sand', label: '暖沙纸感' },
+    { id: 'graphite-studio', label: '石墨暗调' },
+    { id: 'aurora-mist', label: '极光雾蓝' },
+    { id: 'sunset-terracotta', label: '暖橙暮色' },
+    { id: 'solid', label: '纯色' },
+  ];
+
+  const mockups: { id: WindowMockupKind; label: string }[] = [
+    { id: 'windows11', label: 'Win11 窗口' },
+    { id: 'macos', label: 'macOS 窗口' },
+    { id: 'minimal-glass', label: '极简边框' },
+    { id: 'none', label: '无外框' },
+  ];
+
+  const openings: { id: OpeningTransitionKind; label: string }[] = [
+    { id: 'none', label: '无' },
+    { id: 'gather', label: '聚拢' },
+    { id: 'slide', label: '侧滑' },
+    { id: 'light-3d', label: '轻 3D' },
+  ];
+
+  return (
+    <aside className="right-inspector">
+      <div className="inspector-header">
+        <div className="inspector-title">全片设置</div>
+        <div className="inspector-subtitle">
+          {selectedSeg
+            ? `已选中 ${selectedSeg.label} · 变速 ${selectedSeg.playbackRate}x`
+            : `共 ${store.project.segments.length} 段主轨道 · 实时联动预览`}
+        </div>
+      </div>
+
+      <div className="inspector-scroll">
+        {selectedSeg && !selectedSeg.isFreezeFrame && (
+          <div className="inspector-section">
+            <div className="section-label">当前片段变速 ({selectedSeg.label})</div>
+            <div className="chip-row">
+              {[0.5, 1, 1.25, 1.5, 2].map((rate) => (
+                <button
+                  key={rate}
+                  className={`chip-btn tabular ${selectedSeg.playbackRate === rate ? 'active' : ''}`}
+                  onClick={() => store.setSegmentSpeed(selectedSeg.id, rate)}
+                >
+                  {rate}x
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="inspector-section">
+          <div className="section-label">背景</div>
+          <div className="chip-row">
+            {backgrounds.map((bg) => (
+              <button
+                key={bg.id}
+                className={`chip-btn ${appearance.backgroundKind === bg.id ? 'active' : ''}`}
+                onClick={() => store.updateAppearance({ backgroundKind: bg.id })}
+              >
+                {bg.label}
+              </button>
+            ))}
+          </div>
+          <div className="control-row">
+            <span className="control-label">背景缓慢流动</span>
+            <button
+              className={`switch-btn ${appearance.animatedBackground ? 'on' : ''}`}
+              onClick={() =>
+                store.updateAppearance({ animatedBackground: !appearance.animatedBackground })
+              }
+            />
+          </div>
+        </div>
+
+        <div className="inspector-section">
+          <div className="section-label">布局与样机</div>
+          <div className="control-row">
+            <span className="control-label">留白边距</span>
+            <input
+              type="range"
+              className="range-slider"
+              min={0}
+              max={140}
+              value={appearance.padding}
+              onChange={(e) => store.updateAppearance({ padding: Number(e.target.value) })}
+            />
+            <span className="control-value tabular">{appearance.padding}</span>
+          </div>
+          <div className="control-row">
+            <span className="control-label">卡片圆角</span>
+            <input
+              type="range"
+              className="range-slider"
+              min={0}
+              max={32}
+              value={appearance.cornerRadius}
+              onChange={(e) => store.updateAppearance({ cornerRadius: Number(e.target.value) })}
+            />
+            <span className="control-value tabular">{appearance.cornerRadius}</span>
+          </div>
+          <div className="control-row">
+            <span className="control-label">阴影强度</span>
+            <input
+              type="range"
+              className="range-slider"
+              min={0}
+              max={100}
+              value={appearance.shadowStrength}
+              onChange={(e) => store.updateAppearance({ shadowStrength: Number(e.target.value) })}
+            />
+            <span className="control-value tabular">{appearance.shadowStrength}%</span>
+          </div>
+          <div className="chip-row" style={{ marginTop: 4 }}>
+            {mockups.map((m) => (
+              <button
+                key={m.id}
+                className={`chip-btn ${appearance.mockup === m.id ? 'active' : ''}`}
+                onClick={() => store.updateAppearance({ mockup: m.id })}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="inspector-section">
+          <div className="section-label">光标与点击反馈</div>
+          <div className="control-row">
+            <span className="control-label">光标倍率</span>
+            <input
+              type="range"
+              className="range-slider"
+              min={0.7}
+              max={2.4}
+              step={0.1}
+              value={appearance.cursorScale}
+              onChange={(e) => store.updateAppearance({ cursorScale: Number(e.target.value) })}
+            />
+            <span className="control-value tabular">{appearance.cursorScale.toFixed(1)}x</span>
+          </div>
+          <div className="control-row">
+            <span className="control-label">点击波纹反馈</span>
+            <button
+              className={`switch-btn ${appearance.clickFeedback ? 'on' : ''}`}
+              onClick={() => store.updateAppearance({ clickFeedback: !appearance.clickFeedback })}
+            />
+          </div>
+          <div className="control-row">
+            <span className="control-label">静止自动隐藏</span>
+            <button
+              className={`switch-btn ${appearance.hideIdleCursor ? 'on' : ''}`}
+              onClick={() => store.updateAppearance({ hideIdleCursor: !appearance.hideIdleCursor })}
+            />
+          </div>
+        </div>
+
+        <div className="inspector-section">
+          <div className="section-label">摄像头画中画与声音</div>
+          <div className="control-row">
+            <span className="control-label">启用摄像头画中画</span>
+            <button
+              className={`switch-btn ${appearance.cameraEnabled ? 'on' : ''}`}
+              onClick={() => store.updateAppearance({ cameraEnabled: !appearance.cameraEnabled })}
+            />
+          </div>
+          <div className="control-row">
+            <span className="control-label">主音轨音量</span>
+            <input
+              type="range"
+              className="range-slider"
+              min={0}
+              max={150}
+              value={appearance.audioVolume}
+              onChange={(e) => store.updateAppearance({ audioVolume: Number(e.target.value) })}
+            />
+            <span className="control-value tabular">{appearance.audioVolume}%</span>
+          </div>
+        </div>
+
+        <div className="inspector-section">
+          <div className="section-label">开场与运镜</div>
+          <div className="chip-row">
+            {openings.map((op) => (
+              <button
+                key={op.id}
+                className={`chip-btn ${appearance.openingTransition === op.id ? 'active' : ''}`}
+                onClick={() => store.updateAppearance({ openingTransition: op.id })}
+              >
+                {op.label}
+              </button>
+            ))}
+          </div>
+          <div className="chip-row" style={{ marginTop: 4 }}>
+            <button className="pill-btn" onClick={() => store.regenerateAutoZoom(1.55)}>
+              <IconZoomIn size={13} /> 一键自动运镜
+            </button>
+            <button className="pill-btn" onClick={store.addManualZoomAtPlayhead}>
+              + 手动缩放
+            </button>
+            <button className="pill-btn" onClick={store.addScreen3DAtPlayhead}>
+              <IconCube3D size={13} /> + 3D 运镜
+            </button>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+};

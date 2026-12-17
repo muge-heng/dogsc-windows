@@ -1,0 +1,637 @@
+import {
+  evaluateCameraFrame,
+  evaluateCursorAtOutputTime,
+} from '../core/motionEvaluator';
+import { mapOutputTimeToSource } from '../core/timelineMap';
+import type {
+  AspectRatioPreset,
+  BackgroundStyleKind,
+  ProjectState,
+  SceneAppearance,
+} from '../core/types';
+
+export interface CompositorRenderOptions {
+  outputTime: number;
+  allowAnimatedBg: boolean;
+  blurRadiusFactor: number;
+  videoElement: HTMLVideoElement | null;
+  cameraVideoElement?: HTMLVideoElement | null;
+}
+
+export function getAspectDimensions(
+  aspect: AspectRatioPreset,
+  baseHeight: number
+): { width: number; height: number } {
+  const h = Math.max(360, Math.round(baseHeight));
+  switch (aspect) {
+    case '9:16':
+      return { width: Math.round((h * 9) / 16), height: h };
+    case '1:1':
+      return { width: h, height: h };
+    case '4:3':
+      return { width: Math.round((h * 4) / 3), height: h };
+    case '16:9':
+    default:
+      return { width: Math.round((h * 16) / 9), height: h };
+  }
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+function drawBackground(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  appearance: SceneAppearance,
+  time: number,
+  allowAnimated: boolean
+) {
+  const kind: BackgroundStyleKind = appearance.backgroundKind;
+  if (kind === 'solid') {
+    ctx.fillStyle = appearance.solidColor;
+    ctx.fillRect(0, 0, w, h);
+    return;
+  }
+
+  const drift = allowAnimated && appearance.animatedBackground ? Math.sin(time * 0.45) * 0.08 : 0;
+  const driftY = allowAnimated && appearance.animatedBackground ? Math.cos(time * 0.35) * 0.06 : 0;
+
+  const grad = ctx.createLinearGradient(w * (0.1 + drift), 0, w * (0.9 - drift), h);
+  if (kind === 'fluid-ocean') {
+    grad.addColorStop(0, '#071B3E');
+    grad.addColorStop(0.45, '#0F3E7A');
+    grad.addColorStop(1, '#081D40');
+  } else if (kind === 'warm-sand') {
+    grad.addColorStop(0, '#E8DFD3');
+    grad.addColorStop(0.55, '#D7C7B2');
+    grad.addColorStop(1, '#C5AF96');
+  } else if (kind === 'graphite-studio') {
+    grad.addColorStop(0, '#232426');
+    grad.addColorStop(0.5, '#17181A');
+    grad.addColorStop(1, '#0F1012');
+  } else if (kind === 'aurora-mist') {
+    grad.addColorStop(0, '#142B30');
+    grad.addColorStop(0.5, '#1F4E5F');
+    grad.addColorStop(1, '#1A2639');
+  } else {
+    // sunset-terracotta
+    grad.addColorStop(0, '#3B231E');
+    grad.addColorStop(0.5, '#8A462E');
+    grad.addColorStop(1, '#291815');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle organic fluid glow orb (restrained, matching DogSC official screenshot)
+  const orb = ctx.createRadialGradient(
+    w * (0.28 + drift),
+    h * (0.3 + driftY),
+    10,
+    w * (0.28 + drift),
+    h * (0.3 + driftY),
+    w * 0.58
+  );
+  if (kind === 'fluid-ocean') {
+    orb.addColorStop(0, 'rgba(42, 138, 255, 0.36)');
+    orb.addColorStop(1, 'rgba(7, 27, 62, 0)');
+  } else if (kind === 'warm-sand') {
+    orb.addColorStop(0, 'rgba(255, 250, 242, 0.55)');
+    orb.addColorStop(1, 'rgba(232, 223, 211, 0)');
+  } else {
+    orb.addColorStop(0, 'rgba(218, 122, 82, 0.24)');
+    orb.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  }
+  ctx.fillStyle = orb;
+  ctx.fillRect(0, 0, w, h);
+}
+
+/**
+ * Procedural high-clarity Windows 11 desktop demo surface so the user immediately
+ * experiences smooth auto-zoom, cursor tracking, 3D tilt, and editing without needing
+ * to import a file first.
+ */
+function drawDemoDesktopContent(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  sourceTime: number
+) {
+  // Clean editorial desktop workspace mockup
+  const bg = ctx.createLinearGradient(x, y, x + w, y + h);
+  bg.addColorStop(0, '#F7F6F2');
+  bg.addColorStop(1, '#ECEAE2');
+  ctx.fillStyle = bg;
+  ctx.fillRect(x, y, w, h);
+
+  // Sidebar
+  const sbW = w * 0.22;
+  ctx.fillStyle = '#FAFAF8';
+  ctx.fillRect(x, y, sbW, h);
+  ctx.fillStyle = 'rgba(28,28,27,0.08)';
+  ctx.fillRect(x + sbW, y, 1, h);
+
+  // Sidebar items
+  const navLabels = ['概览工作台', '自动运镜引擎', '性能调控中心', '硬件编码导出', '本地字幕库'];
+  const activeIdx = Math.floor((sourceTime / 4.4) % navLabels.length);
+  ctx.font = `500 ${Math.max(11, Math.round(h * 0.024))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+  navLabels.forEach((lbl, i) => {
+    const iy = y + h * 0.1 + i * (h * 0.085);
+    if (i === activeIdx) {
+      drawRoundedRectPath(ctx, x + sbW * 0.08, iy - h * 0.025, sbW * 0.84, h * 0.06, 8);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(196, 99, 63, 0.35)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#C4633F';
+    } else {
+      ctx.fillStyle = '#585754';
+    }
+    ctx.fillText(lbl, x + sbW * 0.16, iy + h * 0.012);
+  });
+
+  // Main content cards
+  const mx = x + sbW + w * 0.04;
+  const mw = w - sbW - w * 0.08;
+  ctx.fillStyle = '#1C1C1B';
+  ctx.font = `600 ${Math.max(15, Math.round(h * 0.038))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+  ctx.fillText('DogSC Windows 11 实时演示画布', mx, y + h * 0.12);
+
+  ctx.fillStyle = '#6B6A66';
+  ctx.font = `400 ${Math.max(11, Math.round(h * 0.022))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+  ctx.fillText(
+    'WGC 零拷贝采集 · WASAPI 双轨音频 · 弹簧自动运镜 · NVENC/QSV/AMF 硬件导出',
+    mx,
+    y + h * 0.175
+  );
+
+  // 3 KPI cards
+  const cardW = (mw - w * 0.03) / 3;
+  const cardH = h * 0.21;
+  const cardY = y + h * 0.23;
+  const cards = [
+    { k: '采集帧率', v: '60 FPS', sub: 'Windows.Graphics.Capture' },
+    { k: '内存占用', v: '142 MB', sub: 'WebView2 + 空闲降频' },
+    { k: '编码加速', v: 'NVENC', sub: 'H.264 / HEVC 4K' },
+  ];
+  cards.forEach((c, idx) => {
+    const cx = mx + idx * (cardW + w * 0.015);
+    drawRoundedRectPath(ctx, cx, cardY, cardW, cardH, 12);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(28,28,27,0.08)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.fillStyle = '#706F6B';
+    ctx.font = `500 ${Math.max(10, Math.round(h * 0.02))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+    ctx.fillText(c.k, cx + cardW * 0.09, cardY + cardH * 0.28);
+
+    ctx.fillStyle = idx === 1 ? '#C4633F' : '#1C1C1B';
+    ctx.font = `600 ${Math.max(16, Math.round(h * 0.042))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+    ctx.fillText(c.v, cx + cardW * 0.09, cardY + cardH * 0.62);
+
+    ctx.fillStyle = '#8A8882';
+    ctx.font = `400 ${Math.max(9, Math.round(h * 0.017))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+    ctx.fillText(c.sub, cx + cardW * 0.09, cardY + cardH * 0.85);
+  });
+
+  // Live animated waveform / curve card below
+  const chartY = cardY + cardH + h * 0.05;
+  const chartH = h * 0.42;
+  drawRoundedRectPath(ctx, mx, chartY, mw, chartH, 14);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(28,28,27,0.08)';
+  ctx.stroke();
+
+  ctx.fillStyle = '#1C1C1B';
+  ctx.font = `600 ${Math.max(12, Math.round(h * 0.025))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+  ctx.fillText('实时运镜弹簧包络与性能曲线', mx + mw * 0.035, chartY + chartH * 0.17);
+
+  // Draw crisp smooth curve
+  ctx.beginPath();
+  const plotX = mx + mw * 0.04;
+  const plotW = mw * 0.92;
+  const plotBaseY = chartY + chartH * 0.82;
+  const plotAmp = chartH * 0.45;
+  for (let i = 0; i <= 48; i++) {
+    const t = i / 48;
+    const px = plotX + t * plotW;
+    const wave =
+      0.52 +
+      0.26 * Math.sin(t * Math.PI * 3 + sourceTime * 1.4) +
+      0.14 * Math.cos(t * Math.PI * 5 - sourceTime * 0.9);
+    const py = plotBaseY - wave * plotAmp;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.strokeStyle = '#C4633F';
+  ctx.lineWidth = Math.max(2, h * 0.004);
+  ctx.stroke();
+}
+
+function drawWindowMockupChrome(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  chromeH: number,
+  kind: SceneAppearance['mockup'],
+  title: string
+) {
+  if (kind === 'none') return;
+  ctx.fillStyle = kind === 'minimal-glass' ? 'rgba(250,250,249,0.82)' : '#F5F5F3';
+  ctx.fillRect(x, y, w, chromeH);
+  ctx.fillStyle = 'rgba(28,28,27,0.08)';
+  ctx.fillRect(x, y + chromeH - 1, w, 1);
+
+  if (kind === 'macos') {
+    const colors = ['#FF5F57', '#FEBC2E', '#28C840'];
+    colors.forEach((c, i) => {
+      ctx.beginPath();
+      ctx.arc(x + 18 + i * 18, y + chromeH / 2, 5.2, 0, Math.PI * 2);
+      ctx.fillStyle = c;
+      ctx.fill();
+    });
+  } else if (kind === 'windows11') {
+    // Win11 minimal window controls on right
+    ctx.strokeStyle = '#555450';
+    ctx.lineWidth = 1.2;
+    const cy = y + chromeH / 2;
+    // Minimize
+    ctx.beginPath();
+    ctx.moveTo(x + w - 76, cy);
+    ctx.lineTo(x + w - 66, cy);
+    ctx.stroke();
+    // Maximize
+    ctx.strokeRect(x + w - 50, cy - 4.5, 9, 9);
+    // Close
+    ctx.beginPath();
+    ctx.moveTo(x + w - 26, cy - 4.5);
+    ctx.lineTo(x + w - 17, cy + 4.5);
+    ctx.moveTo(x + w - 17, cy - 4.5);
+    ctx.lineTo(x + w - 26, cy + 4.5);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#5C5B57';
+  ctx.font = `500 ${Math.max(10, Math.round(chromeH * 0.42))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, x + w / 2, y + chromeH / 2);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+}
+
+function drawCursorAndRipple(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  scale: number,
+  style: SceneAppearance['cursorStyle'],
+  rippleProgress: number | null,
+  clickFeedback: boolean
+) {
+  if (clickFeedback && rippleProgress !== null) {
+    const r = 10 + rippleProgress * 36 * scale;
+    const alpha = Math.max(0, 1 - rippleProgress);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(196, 99, 63, ${(alpha * 0.85).toFixed(3)})`;
+    ctx.lineWidth = 2.5 * scale;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, r * 0.55, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(196, 99, 63, ${(alpha * 0.24).toFixed(3)})`;
+    ctx.fill();
+  }
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(scale, scale);
+
+  if (style === 'minimal-ring') {
+    ctx.beginPath();
+    ctx.arc(0, 0, 9, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(196, 99, 63, 0.28)';
+    ctx.fill();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  } else {
+    // Crisp high-DPI pointer arrow
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 19);
+    ctx.lineTo(5.2, 14.2);
+    ctx.lineTo(8.8, 21.5);
+    ctx.lineTo(11.6, 20.1);
+    ctx.lineTo(8.0, 13.0);
+    ctx.lineTo(14.5, 13.0);
+    ctx.closePath();
+
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetY = 1.5;
+    ctx.fillStyle = style === 'macos-dark' ? '#141413' : '#FFFFFF';
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = style === 'macos-dark' ? '#FFFFFF' : '#141413';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+export function renderCompositeFrame(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  project: ProjectState,
+  options: CompositorRenderOptions
+) {
+  const { appearance } = project;
+  const { outputTime, allowAnimatedBg, blurRadiusFactor, videoElement } = options;
+
+  ctx.clearRect(0, 0, width, height);
+  drawBackground(ctx, width, height, appearance, outputTime, allowAnimatedBg);
+
+  const cursorState = evaluateCursorAtOutputTime(
+    project.segments,
+    project.pointerEvents,
+    outputTime,
+    appearance.hideIdleCursor
+  );
+
+  const camera = evaluateCameraFrame(
+    project.zoomClips,
+    project.screen3DClips,
+    outputTime,
+    cursorState.position,
+    appearance.openingTransition,
+    appearance.openingDuration
+  );
+
+  const mapped = mapOutputTimeToSource(project.segments, outputTime);
+  const sourceTime = mapped ? mapped.sourceTime : outputTime;
+
+  // Compute fitted card rectangle
+  const padRatio = appearance.padding / 1080;
+  const padPx = Math.min(width, height) * padRatio;
+  const chromeH = appearance.mockup === 'none' ? 0 : Math.max(24, Math.round(height * 0.036));
+  const availW = Math.max(120, width - padPx * 2);
+  const availH = Math.max(120, height - padPx * 2 - chromeH);
+
+  const srcAspect =
+    videoElement && videoElement.videoWidth > 0 && videoElement.videoHeight > 0
+      ? videoElement.videoWidth / videoElement.videoHeight
+      : 16 / 9;
+
+  let contentW = availW;
+  let contentH = contentW / srcAspect;
+  if (contentH > availH) {
+    contentH = availH;
+    contentW = contentH * srcAspect;
+  }
+
+  const cardW = contentW;
+  const cardH = contentH + chromeH;
+  const cardX = (width - cardW) / 2;
+  const cardY = (height - cardH) / 2;
+
+  ctx.save();
+  ctx.globalAlpha = camera.openingOpacity;
+
+  // Apply Zoom + 3D perspective approximation in Canvas2D (guaranteed 60fps & zero WebGL context loss)
+  const totalScale = camera.zoomScale * camera.screen3D.scale * camera.openingScale;
+  const yawRad = ((camera.screen3D.rotationY + camera.openingTiltY) * Math.PI) / 180;
+  const pitchRad = (camera.screen3D.rotationX * Math.PI) / 180;
+  const rollRad = (camera.screen3D.rotationZ * Math.PI) / 180;
+
+  const anchorX = cardX + contentW * camera.zoomFocus.x;
+  const anchorY = cardY + chromeH + contentH * camera.zoomFocus.y;
+
+  ctx.translate(width / 2 + camera.openingOffsetX, height / 2);
+  ctx.rotate(rollRad);
+  // Subtle perspective skew/foreshortening for authentic 3D tilt feel
+  const scaleX = Math.max(0.7, Math.cos(yawRad));
+  const scaleY = Math.max(0.72, Math.cos(pitchRad));
+  const skewY = Math.sin(yawRad) * 0.14;
+  const skewX = Math.sin(pitchRad) * 0.1;
+  ctx.transform(scaleX, skewY, skewX, scaleY, 0, 0);
+  ctx.scale(totalScale, totalScale);
+  ctx.translate(-anchorX, -anchorY);
+
+  // Drop shadow behind screen card
+  const scaledRadius = (appearance.cornerRadius / 1080) * height;
+  ctx.save();
+  if (appearance.shadowStrength > 0) {
+    const s = appearance.shadowStrength / 100;
+    ctx.shadowColor = `rgba(0, 0, 0, ${(0.48 * s).toFixed(3)})`;
+    ctx.shadowBlur = Math.max(8, height * 0.05 * s * blurRadiusFactor);
+    ctx.shadowOffsetY = height * 0.018 * s;
+  }
+  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
+  ctx.fillStyle = '#141413';
+  ctx.fill();
+  ctx.restore();
+
+  // Clip rounded screen card
+  ctx.save();
+  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
+  ctx.clip();
+
+  drawWindowMockupChrome(
+    ctx,
+    cardX,
+    cardY,
+    cardW,
+    chromeH,
+    appearance.mockup,
+    appearance.mockupTitle
+  );
+
+  const contentX = cardX;
+  const contentY = cardY + chromeH;
+
+  if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
+    ctx.drawImage(videoElement, contentX, contentY, contentW, contentH);
+  } else {
+    drawDemoDesktopContent(ctx, contentX, contentY, contentW, contentH, sourceTime);
+  }
+
+  // Blur / Spotlight masks active at outputTime
+  for (const mask of project.masks) {
+    if (outputTime < mask.startTime || outputTime > mask.endTime) continue;
+    const mx = contentX + mask.x * contentW;
+    const my = contentY + mask.y * contentH;
+    const mw = mask.width * contentW;
+    const mh = mask.height * contentH;
+
+    if (mask.mode === 'blur') {
+      ctx.save();
+      drawRoundedRectPath(ctx, mx, my, mw, mh, mask.cornerRadius);
+      ctx.clip();
+      ctx.filter = `blur(${Math.max(4, Math.round((mask.strength / 100) * 16 * blurRadiusFactor))}px)`;
+      if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
+        ctx.drawImage(videoElement, contentX, contentY, contentW, contentH);
+      } else {
+        drawDemoDesktopContent(ctx, contentX, contentY, contentW, contentH, sourceTime);
+      }
+      ctx.filter = 'none';
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.fillRect(mx, my, mw, mh);
+      ctx.restore();
+    } else {
+      // Spotlight darkens outside
+      ctx.save();
+      ctx.fillStyle = `rgba(10, 10, 12, ${((mask.strength / 100) * 0.58).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.rect(contentX, contentY, contentW, contentH);
+      ctx.rect(mx + mw, my, -mw, mh);
+      ctx.fill('evenodd');
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(mx, my, mw, mh);
+      ctx.restore();
+    }
+  }
+
+  // Cursor & click ripple inside recorded screen coordinates
+  if (cursorState.visible) {
+    const px = contentX + cursorState.position.x * contentW;
+    const py = contentY + cursorState.position.y * contentH;
+    drawCursorAndRipple(
+      ctx,
+      px,
+      py,
+      appearance.cursorScale * (height / 720),
+      appearance.cursorStyle,
+      cursorState.clickRippleProgress,
+      appearance.clickFeedback
+    );
+  }
+
+  ctx.restore(); // end card clip
+
+  // Subtle card hairline border
+  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.restore(); // end camera transform
+
+  // Camera PiP overlay (drawn in canvas space)
+  if (appearance.cameraEnabled) {
+    const camSize = Math.min(width, height) * (appearance.cameraSize / 100);
+    const margin = Math.round(height * 0.045);
+    const camX =
+      appearance.cameraCorner.includes('right') ? width - camSize - margin : margin;
+    const camY =
+      appearance.cameraCorner.includes('bottom') ? height - camSize - margin : margin;
+
+    ctx.save();
+    if (appearance.cameraShape === 'circle') {
+      ctx.beginPath();
+      ctx.arc(camX + camSize / 2, camY + camSize / 2, camSize / 2, 0, Math.PI * 2);
+      ctx.clip();
+    } else {
+      drawRoundedRectPath(ctx, camX, camY, camSize, camSize, 18);
+      ctx.clip();
+    }
+
+    if (options.cameraVideoElement && options.cameraVideoElement.readyState >= 2) {
+      if (appearance.cameraMirror) {
+        ctx.translate(camX + camSize, camY);
+        ctx.scale(-1, 1);
+        ctx.drawImage(options.cameraVideoElement, 0, 0, camSize, camSize);
+      } else {
+        ctx.drawImage(options.cameraVideoElement, camX, camY, camSize, camSize);
+      }
+    } else {
+      const camGrad = ctx.createLinearGradient(camX, camY, camX + camSize, camY + camSize);
+      camGrad.addColorStop(0, '#2A2A28');
+      camGrad.addColorStop(1, '#1A1A18');
+      ctx.fillStyle = camGrad;
+      ctx.fillRect(camX, camY, camSize, camSize);
+      ctx.fillStyle = '#D5D4CE';
+      ctx.font = `500 ${Math.max(10, Math.round(camSize * 0.12))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('摄像头画中画', camX + camSize / 2, camY + camSize / 2);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+    }
+    ctx.restore();
+  }
+
+  // Bilingual subtitles (drawn crisp at bottom center, matching DogSC screenshot)
+  if (appearance.subtitleVisible) {
+    const cue = project.subtitles.find(
+      (s) => outputTime >= s.startTime && outputTime <= s.endTime
+    );
+    if (cue) {
+      const scaleFactor = height / 720;
+      const primarySize = Math.round(appearance.subtitleFontSize * scaleFactor);
+      const secondarySize = Math.round(appearance.subtitleFontSize * 0.72 * scaleFactor);
+
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
+      ctx.font = `600 ${primarySize}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+      const pw = ctx.measureText(cue.primaryText).width;
+      let sw = 0;
+      if (cue.secondaryText) {
+        ctx.font = `500 ${secondarySize}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+        sw = ctx.measureText(cue.secondaryText).width;
+      }
+
+      const boxW = Math.min(width * 0.88, Math.max(pw, sw) + 34 * scaleFactor);
+      const hasSecond = Boolean(cue.secondaryText);
+      const boxH = (hasSecond ? primarySize + secondarySize + 24 : primarySize + 20) * 1.05;
+      const boxX = (width - boxW) / 2;
+      const boxY = height - boxH - height * 0.055;
+
+      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, 10 * scaleFactor);
+      ctx.fillStyle = 'rgba(18, 18, 17, 0.72)';
+      ctx.fill();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `600 ${primarySize}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+      ctx.fillText(
+        cue.primaryText,
+        width / 2,
+        hasSecond ? boxY + boxH * 0.36 : boxY + boxH * 0.52
+      );
+
+      if (cue.secondaryText) {
+        ctx.fillStyle = 'rgba(242, 242, 238, 0.88)';
+        ctx.font = `500 ${secondarySize}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+        ctx.fillText(cue.secondaryText, width / 2, boxY + boxH * 0.73);
+      }
+      ctx.restore();
+    }
+  }
+}
