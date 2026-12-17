@@ -20,6 +20,8 @@ interface PreviewStageProps {
   store: EditorStore;
   videoRef: React.RefObject<HTMLVideoElement>;
   cameraVideoRef?: React.RefObject<HTMLVideoElement>;
+  wallpaperVideoRef?: React.RefObject<HTMLVideoElement>;
+  wallpaperImageRef?: React.RefObject<HTMLImageElement>;
   resourceStats: SystemResourceStats;
   onFpsSample: (fps: number, throttled: boolean) => void;
 }
@@ -68,6 +70,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   store,
   videoRef,
   cameraVideoRef,
+  wallpaperVideoRef,
+  wallpaperImageRef,
   resourceStats,
   onFpsSample,
 }) => {
@@ -289,6 +293,19 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       // Sync source HTMLVideoElement & real webcam HTMLVideoElement
       const vid = videoRef.current;
       const camVid = cameraVideoRef?.current ?? null;
+      const wpVid = wallpaperVideoRef?.current ?? null;
+      const wpImg = wallpaperImageRef?.current ?? null;
+      if (
+        store.project.appearance.backgroundKind === 'video-wallpaper' &&
+        wpVid &&
+        Number.isFinite(wpVid.duration) &&
+        wpVid.duration > 0.1
+      ) {
+        const targetWp = outTime % wpVid.duration;
+        if (Math.abs(wpVid.currentTime - targetWp) > 0.12) {
+          wpVid.currentTime = targetWp;
+        }
+      }
       const hit = mapOutputTimeToSource(store.project.segments, outTime);
       if (hit && !store.project.isDemoMode) {
         const driftThreshold = store.isPlaying ? 0.22 : 0.04;
@@ -314,6 +331,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         blurRadiusFactor: blurFactor,
         videoElement: vid,
         cameraVideoElement: camVid,
+        wallpaperVideoElement: wpVid,
+        wallpaperImageElement: wpImg,
       });
     };
 
@@ -712,6 +731,33 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
           style={{ display: 'none' }}
         />
       )}
+
+      {store.project.appearance.backgroundKind === 'video-wallpaper' &&
+        store.project.appearance.wallpaperUrl &&
+        wallpaperVideoRef && (
+          <video
+            ref={wallpaperVideoRef}
+            src={store.project.appearance.wallpaperUrl}
+            muted
+            loop
+            playsInline
+            preload="auto"
+            onLoadedData={() => setVideoReadyTick((n) => n + 1)}
+            onSeeked={() => setVideoReadyTick((n) => n + 1)}
+            style={{ display: 'none' }}
+          />
+        )}
+      {store.project.appearance.backgroundKind === 'image-wallpaper' &&
+        store.project.appearance.wallpaperUrl &&
+        wallpaperImageRef && (
+          <img
+            ref={wallpaperImageRef}
+            src={store.project.appearance.wallpaperUrl}
+            alt=""
+            onLoad={() => setVideoReadyTick((n) => n + 1)}
+            style={{ display: 'none' }}
+          />
+        )}
 
       {/* Playback & Stage Quick Controls */}
       <div className="playback-bar">

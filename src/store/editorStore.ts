@@ -3,6 +3,7 @@ import { planAutoZoomClips } from '../core/autoZoomPlanner';
 import { createDemoProject } from '../core/demoProject';
 import { applyPerformancePreset, patchPerformanceConfig } from '../core/performance';
 import { deserializeProjectFromDisk } from '../core/projectPersistence';
+import { removeSilencesFromSegments } from '../core/silenceCut';
 import {
   getTotalOutputDuration,
   insertFreezeFrameAtOutputTime,
@@ -12,6 +13,9 @@ import {
 } from '../core/timelineMap';
 import type {
   BlurSpotlightMask,
+  ClipGroup,
+  ClipGroupMember,
+  GroupableClipKind,
   HTMLMotionOverlay,
   PerformanceConfig,
   PerformancePresetId,
@@ -73,6 +77,7 @@ export function createEmptyProject(): ProjectState {
     htmlMotions: [],
     masks: [],
     markers: [],
+    clipGroups: [],
     appearance: {
       aspectRatio: '16:9',
       backgroundKind: 'fluid-ocean',
@@ -92,6 +97,15 @@ export function createEmptyProject(): ProjectState {
       cameraSize: 20,
       cameraShape: 'circle',
       cameraMirror: true,
+      cameraBeautyEnabled: false,
+      cameraSkinSmooth: 45,
+      cameraBrightness: 6,
+      cameraWarmth: 8,
+      cameraPortraitZoom: 1.0,
+      cameraPortraitOffsetY: 0,
+      wallpaperUrl: null,
+      wallpaperBlur: 0,
+      wallpaperOpacity: 100,
       audioVolume: 100,
       voiceDucking: false,
       openingTransition: 'gather',
@@ -124,6 +138,7 @@ export function useEditorStore() {
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [selection, setSelection] = useState<SelectionState>({ kind: 'none', id: null });
+  const [multiSelection, setMultiSelection] = useState<ClipGroupMember[]>([]);
   const [copiedAppearance, setCopiedAppearance] = useState<SceneAppearance | null>(null);
   const [copiedClip, setCopiedClip] = useState<CopiedClipPayload | null>(null);
 
@@ -771,6 +786,169 @@ export function useEditorStore() {
     setSelection({ kind: 'none', id: null });
   }, [selection, deleteSelectedSegment, commitProject]);
 
+
+  const toggleMultiSelect = useCallback(
+    (kind: GroupableClipKind, id: string) => {
+      setMultiSelection((prev) => {
+        const exists = prev.some((m) => m.kind === kind && m.id === id);
+        let next = exists
+          ? prev.filter((m) => !(m.kind === kind && m.id === id))
+          : [...prev, { kind, id }];
+        // Also seed with current single selection if transitioning from single to multi
+        if (
+          prev.length === 0 &&
+          selection.id &&
+          selection.kind !== 'none' &&
+          selection.kind !== 'segment' &&
+          !(selection.kind === kind && selection.id === id)
+        ) {
+          next = [{ kind: selection.kind, id: selection.id }, ...next];
+        }
+        return next;
+      });
+      setSelection({ kind, id });
+    },
+    [selection]
+  );
+
+  const clearMultiSelection = useCallback(() => {
+    setMultiSelection([]);
+  }, []);
+
+  const groupSelectedClips = useCallback(() => {
+    if (multiSelection.length < 2) {
+      flashNotice('请按住 Shift 点击至少 2 个时间轴片段后再编组');
+      return;
+    }
+    const group: ClipGroup = {
+      id: nextUid('grp'),
+      name: `编组 ${(project.clipGroups?.length ?? 0) + 1}`,
+      members: multiSelection.map((m) => ({ ...m })),
+    };
+    commitProject((prev) => ({
+      ...prev,
+      clipGroups: [...(prev.clipGroups ?? []), group],
+    }));
+    flashNotice(`已创建「${group.name}」（包含 ${group.members.length} 个片段）`);
+  }, [multiSelection, project.clipGroups, commitProject, flashNotice]);
+
+  const ungroupClipGroup = useCallback(
+    (groupId: string) => {
+      commitProject((prev) => ({
+        ...prev,
+        clipGroups: (prev.clipGroups ?? []).filter((g) => g.id !== groupId),
+      }));
+      flashNotice('已解散片段编组');
+    },
+    [commitProject, flashNotice]
+  );
+
+  const shiftClipsByDelta = useCallback(
+    (members: ClipGroupMember[], deltaSec: number) => {
+      if (members.length === 0 || Math.abs(deltaSec) < 0.005) return;
+      const keySet = new Set(members.map((m) => `${m.kind}:${m.id}`));
+      commitProject((prev) => {
+        const total = Math.max(4, getTotalOutputDuration(prev.segments));
+        return {
+          ...prev,
+          zoomClips: prev.zoomClips.map((z) => {
+            if (!keySet.has(`zoom:${z.id}`)) return z;
+            const dur = z.endTime - z.startTime;
+            const ns = Number(Math.max(0, Math.min(total - dur, z.startTime + deltaSec)).toFixed(2));
+            return { ...z, startTime: ns, endTime: Number((ns + dur).toFixed(2)) };
+          }),
+          screen3DClips: prev.screen3DClips.map((c) => {
+            if (!keySet.has(`screen3d:${c.id}`)) return c;
+            const ns = Number(Math.max(0, Math.min(total - c.duration, c.startTime + deltaSec)).toFixed(2));
+            return { ...c, startTime: ns };
+          }),
+          htmlMotions: prev.htmlMotions.map((m) => {
+            if (!keySet.has(`motion:${m.id}`)) return m;
+            const dur = m.endTime - m.startTime;
+            const ns = Number(Math.max(0, Math.min(total - dur, m.startTime + deltaSec)).toFixed(2));
+            return { ...m, startTime: ns, endTime: Number((ns + dur).toFixed(2)) };
+          }),
+          subtitles: prev.subtitles.map((s) => {
+            if (!keySet.has(`subtitle:${s.id}`)) return s;
+            const dur = s.endTime - s.startTime;
+            const ns = Number(Math.max(0, Math.min(total - dur, s.startTime + deltaSec)).toFixed(2));
+            return { ...s, startTime: ns, endTime: Number((ns + dur).toFixed(2)) };
+          }),
+          masks: prev.masks.map((mk) => {
+            if (!keySet.has(`mask:${mk.id}`)) return mk;
+            const dur = mk.endTime - mk.startTime;
+            const ns = Number(Math.max(0, Math.min(total - dur, mk.startTime + deltaSec)).toFixed(2));
+            return { ...mk, startTime: ns, endTime: Number((ns + dur).toFixed(2)) };
+          }),
+        };
+      });
+    },
+    [commitProject]
+  );
+
+  const alignSelectedClips = useCallback(
+    (mode: 'earliest' | 'playhead') => {
+      if (multiSelection.length < 2) return;
+      const keySet = new Set(multiSelection.map((m) => `${m.kind}:${m.id}`));
+      commitProject((prev) => {
+        const starts: number[] = [];
+        prev.zoomClips.forEach((z) => keySet.has(`zoom:${z.id}`) && starts.push(z.startTime));
+        prev.screen3DClips.forEach((c) => keySet.has(`screen3d:${c.id}`) && starts.push(c.startTime));
+        prev.htmlMotions.forEach((m) => keySet.has(`motion:${m.id}`) && starts.push(m.startTime));
+        prev.subtitles.forEach((s) => keySet.has(`subtitle:${s.id}`) && starts.push(s.startTime));
+        prev.masks.forEach((mk) => keySet.has(`mask:${mk.id}`) && starts.push(mk.startTime));
+        const anchor = mode === 'playhead' ? Number(currentTime.toFixed(2)) : Math.min(...starts);
+        const total = Math.max(4, getTotalOutputDuration(prev.segments));
+
+        return {
+          ...prev,
+          zoomClips: prev.zoomClips.map((z) => {
+            if (!keySet.has(`zoom:${z.id}`)) return z;
+            const dur = z.endTime - z.startTime;
+            return { ...z, startTime: anchor, endTime: Number(Math.min(total, anchor + dur).toFixed(2)) };
+          }),
+          screen3DClips: prev.screen3DClips.map((c) =>
+            keySet.has(`screen3d:${c.id}`) ? { ...c, startTime: anchor } : c
+          ),
+          htmlMotions: prev.htmlMotions.map((m) => {
+            if (!keySet.has(`motion:${m.id}`)) return m;
+            const dur = m.endTime - m.startTime;
+            return { ...m, startTime: anchor, endTime: Number(Math.min(total, anchor + dur).toFixed(2)) };
+          }),
+          subtitles: prev.subtitles.map((s) => {
+            if (!keySet.has(`subtitle:${s.id}`)) return s;
+            const dur = s.endTime - s.startTime;
+            return { ...s, startTime: anchor, endTime: Number(Math.min(total, anchor + dur).toFixed(2)) };
+          }),
+          masks: prev.masks.map((mk) => {
+            if (!keySet.has(`mask:${mk.id}`)) return mk;
+            const dur = mk.endTime - mk.startTime;
+            return { ...mk, startTime: anchor, endTime: Number(Math.min(total, anchor + dur).toFixed(2)) };
+          }),
+        };
+      });
+      flashNotice(mode === 'playhead' ? '已将选中片段对齐到播放头' : '已将选中片段左边缘对齐');
+    },
+    [multiSelection, currentTime, commitProject, flashNotice]
+  );
+
+  const cutSourceTimeRange = useCallback(
+    (startSec: number, endSec: number, reasonLabel = '口误重复段') => {
+      if (endSec <= startSec) return;
+      commitProject((prev) => ({
+        ...prev,
+        segments: removeSilencesFromSegments(
+          prev.segments,
+          [{ start: startSec, end: endSec, duration: endSec - startSec }],
+          0.02,
+          () => nextUid('seg')
+        ),
+      }));
+      flashNotice(`已波纹剪除${reasonLabel} (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)`);
+    },
+    [commitProject, flashNotice]
+  );
+
   return {
     project,
     setProject,
@@ -799,6 +977,14 @@ export function useEditorStore() {
     setIsPlaying,
     selection,
     setSelection,
+    multiSelection,
+    toggleMultiSelect,
+    clearMultiSelection,
+    groupSelectedClips,
+    ungroupClipGroup,
+    shiftClipsByDelta,
+    alignSelectedClips,
+    cutSourceTimeRange,
     copiedAppearance,
     setCopiedAppearance,
     copyAppearance,

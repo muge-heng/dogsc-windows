@@ -11,6 +11,7 @@ export interface PersistedProjectPayload {
   htmlMotions: ProjectState['htmlMotions'];
   masks: ProjectState['masks'];
   markers: ProjectState['markers'];
+  clipGroups?: ProjectState['clipGroups'];
   appearance: ProjectState['appearance'];
 }
 
@@ -20,6 +21,15 @@ export function clampAudioVolume(volume: number): number {
 }
 
 export function serializeProjectForDisk(project: ProjectState): string {
+  const safeAppearance = {
+    ...project.appearance,
+    audioVolume: clampAudioVolume(project.appearance.audioVolume),
+  };
+  // Never persist ephemeral blob: URLs
+  if (safeAppearance.wallpaperUrl && safeAppearance.wallpaperUrl.startsWith('blob:')) {
+    safeAppearance.wallpaperUrl = null;
+  }
+
   const payload: PersistedProjectPayload = {
     schemaVersion: 1,
     savedAt: Date.now(),
@@ -31,10 +41,8 @@ export function serializeProjectForDisk(project: ProjectState): string {
     htmlMotions: project.htmlMotions,
     masks: project.masks,
     markers: project.markers,
-    appearance: {
-      ...project.appearance,
-      audioVolume: clampAudioVolume(project.appearance.audioVolume),
-    },
+    clipGroups: project.clipGroups ?? [],
+    appearance: safeAppearance,
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -63,6 +71,7 @@ export function deserializeProjectFromDisk(
         Array.isArray(parsed.markers) && parsed.markers.length > 0
           ? parsed.markers
           : base.markers,
+      clipGroups: Array.isArray(parsed.clipGroups) ? parsed.clipGroups : base.clipGroups ?? [],
       appearance: {
         ...base.appearance,
         ...(parsed.appearance ?? {}),

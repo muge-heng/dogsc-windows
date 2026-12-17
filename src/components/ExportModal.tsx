@@ -9,10 +9,12 @@ interface ExportModalProps {
   store: EditorStore;
   videoRef: React.RefObject<HTMLVideoElement>;
   cameraVideoRef?: React.RefObject<HTMLVideoElement>;
+  wallpaperVideoRef?: React.RefObject<HTMLVideoElement>;
+  wallpaperImageRef?: React.RefObject<HTMLImageElement>;
   onClose: () => void;
 }
 
-export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, cameraVideoRef, onClose }) => {
+export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, cameraVideoRef, wallpaperVideoRef, wallpaperImageRef, onClose }) => {
   const [req, setReq] = useState<ExportRequest>({
     format: 'mp4',
     codec: 'h264',
@@ -46,7 +48,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, camer
           setProgress(pct);
           setStatusText(msg);
         },
-        cameraVideoRef?.current ?? null
+        cameraVideoRef?.current ?? null,
+        wallpaperVideoRef?.current ?? null,
+        wallpaperImageRef?.current ?? null
       );
       setResult(res);
     } catch (err) {

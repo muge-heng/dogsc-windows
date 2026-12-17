@@ -16,7 +16,21 @@ export interface CompositorRenderOptions {
   blurRadiusFactor: number;
   videoElement: HTMLVideoElement | null;
   cameraVideoElement?: HTMLVideoElement | null;
+  wallpaperVideoElement?: HTMLVideoElement | null;
+  wallpaperImageElement?: HTMLImageElement | null;
   includeHtmlMotionsOnCanvas?: boolean;
+}
+
+let beautyCanvas: HTMLCanvasElement | null = null;
+function getBeautyCanvas(size: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!beautyCanvas) beautyCanvas = document.createElement('canvas');
+  const s = Math.max(32, Math.ceil(size));
+  if (beautyCanvas.width !== s || beautyCanvas.height !== s) {
+    beautyCanvas.width = s;
+    beautyCanvas.height = s;
+  }
+  return beautyCanvas;
 }
 
 // Reusable offscreen buffer for true trapezoidal 3D perspective slice projection
@@ -72,18 +86,77 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+function drawCoverMedia(
+  ctx: CanvasRenderingContext2D,
+  media: HTMLVideoElement | HTMLImageElement,
+  srcW: number,
+  srcH: number,
+  w: number,
+  h: number,
+  blurPx: number,
+  opacityPct: number
+) {
+  if (srcW <= 0 || srcH <= 0) return;
+  const scale = Math.max(w / srcW, h / srcH);
+  const drawW = srcW * scale;
+  const drawH = srcH * scale;
+  const dx = (w - drawW) / 2;
+  const dy = (h - drawH) / 2;
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.2, Math.min(1, opacityPct / 100));
+  if (blurPx > 0.5) {
+    ctx.filter = `blur(${Math.round(blurPx)}px)`;
+  }
+  ctx.drawImage(media, dx, dy, drawW, drawH);
+  ctx.filter = 'none';
+  ctx.restore();
+}
+
 function drawBackground(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   appearance: SceneAppearance,
   time: number,
-  allowAnimated: boolean
+  allowAnimated: boolean,
+  wallpaperVideo?: HTMLVideoElement | null,
+  wallpaperImage?: HTMLImageElement | null,
+  blurRadiusFactor = 1
 ) {
   const kind: BackgroundStyleKind = appearance.backgroundKind;
   if (kind === 'solid') {
     ctx.fillStyle = appearance.solidColor;
     ctx.fillRect(0, 0, w, h);
+    return;
+  }
+  if (kind === 'video-wallpaper' && wallpaperVideo && wallpaperVideo.readyState >= 2) {
+    ctx.fillStyle = '#0F1012';
+    ctx.fillRect(0, 0, w, h);
+    drawCoverMedia(
+      ctx,
+      wallpaperVideo,
+      wallpaperVideo.videoWidth,
+      wallpaperVideo.videoHeight,
+      w,
+      h,
+      (appearance.wallpaperBlur ?? 0) * blurRadiusFactor,
+      appearance.wallpaperOpacity ?? 100
+    );
+    return;
+  }
+  if (kind === 'image-wallpaper' && wallpaperImage && wallpaperImage.complete && wallpaperImage.naturalWidth > 0) {
+    ctx.fillStyle = '#0F1012';
+    ctx.fillRect(0, 0, w, h);
+    drawCoverMedia(
+      ctx,
+      wallpaperImage,
+      wallpaperImage.naturalWidth,
+      wallpaperImage.naturalHeight,
+      w,
+      h,
+      (appearance.wallpaperBlur ?? 0) * blurRadiusFactor,
+      appearance.wallpaperOpacity ?? 100
+    );
     return;
   }
 
@@ -421,7 +494,7 @@ export function renderCompositeFrame(
   const { outputTime, allowAnimatedBg, blurRadiusFactor, videoElement } = options;
 
   ctx.clearRect(0, 0, width, height);
-  drawBackground(ctx, width, height, appearance, outputTime, allowAnimatedBg);
+  drawBackground(ctx, width, height, appearance, outputTime, allowAnimatedBg, options.wallpaperVideoElement, options.wallpaperImageElement, blurRadiusFactor);
 
   const cursorState = evaluateCursorAtOutputTime(
     project.segments,
@@ -692,12 +765,56 @@ export function renderCompositeFrame(
     }
 
     if (options.cameraVideoElement && options.cameraVideoElement.readyState >= 2) {
-      if (appearance.cameraMirror) {
-        ctx.translate(camX + camSize, camY);
-        ctx.scale(-1, 1);
-        ctx.drawImage(options.cameraVideoElement, 0, 0, camSize, camSize);
+      const cv = options.cameraVideoElement;
+      const vw = cv.videoWidth || 640;
+      const vh = cv.videoHeight || 640;
+      const zoom = Math.max(1.0, Math.min(1.8, appearance.cameraPortraitZoom ?? 1.0));
+      const baseSide = Math.min(vw, vh) / zoom;
+      const offsetYRatio = ((appearance.cameraPortraitOffsetY ?? 0) / 100) * 0.5;
+      const sx = Math.max(0, (vw - baseSide) / 2);
+      const sy = Math.max(0, Math.min(vh - baseSide, (vh - baseSide) / 2 + offsetYRatio * vh));
+
+      const drawFramedCam = (target: CanvasRenderingContext2D, dx: number, dy: number, sz: number) => {
+        if (appearance.cameraMirror) {
+          target.save();
+          target.translate(dx + sz, dy);
+          target.scale(-1, 1);
+          target.drawImage(cv, sx, sy, baseSide, baseSide, 0, 0, sz, sz);
+          target.restore();
+        } else {
+          target.drawImage(cv, sx, sy, baseSide, baseSide, dx, dy, sz, sz);
+        }
+      };
+
+      if (appearance.cameraBeautyEnabled) {
+        const bCanvas = getBeautyCanvas(camSize);
+        const bCtx = bCanvas?.getContext('2d');
+        if (bCanvas && bCtx) {
+          const bright = 100 + (appearance.cameraBrightness ?? 6);
+          const warm = Math.max(0, appearance.cameraWarmth ?? 8);
+          const cool = Math.max(0, -(appearance.cameraWarmth ?? 8));
+          const smooth = Math.max(0, Math.min(100, appearance.cameraSkinSmooth ?? 45));
+
+          bCtx.clearRect(0, 0, bCanvas.width, bCanvas.height);
+          bCtx.filter = `brightness(${bright}%) contrast(103%) saturate(${100 + warm * 0.4}%) sepia(${warm * 0.45}%) hue-rotate(${-cool * 0.4}deg)`;
+          drawFramedCam(bCtx, 0, 0, bCanvas.width);
+          bCtx.filter = 'none';
+
+          // Soft skin-smoothing glow pass preserving crisp eyes/lips detail
+          if (smooth > 4) {
+            bCtx.save();
+            bCtx.globalAlpha = (smooth / 100) * 0.4;
+            bCtx.globalCompositeOperation = 'screen';
+            bCtx.filter = `blur(${Math.max(2, Math.round((smooth / 100) * 6 * blurRadiusFactor))}px)`;
+            drawFramedCam(bCtx, 0, 0, bCanvas.width);
+            bCtx.restore();
+          }
+          ctx.drawImage(bCanvas, camX, camY, camSize, camSize);
+        } else {
+          drawFramedCam(ctx, camX, camY, camSize);
+        }
       } else {
-        ctx.drawImage(options.cameraVideoElement, camX, camY, camSize, camSize);
+        drawFramedCam(ctx, camX, camY, camSize);
       }
     } else if (!options.includeHtmlMotionsOnCanvas) {
       const camGrad = ctx.createLinearGradient(camX, camY, camX + camSize, camY + camSize);

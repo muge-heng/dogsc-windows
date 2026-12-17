@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { BUILTIN_SCENE_PRESETS } from '../core/silenceCut';
 import type {
   BackgroundStyleKind,
@@ -14,6 +14,20 @@ interface RightInspectorProps {
 
 export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
   const { appearance } = store.project;
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleWallpaperImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
+    store.updateAppearance({
+      backgroundKind: isVideo ? 'video-wallpaper' : 'image-wallpaper',
+      wallpaperUrl: url,
+    });
+    store.flashNotice(isVideo ? `已载入循环视频壁纸「${file.name}」` : `已载入图片壁纸「${file.name}」`);
+    e.target.value = '';
+  };
   const selectedMotion =
     store.selection.kind === 'motion'
       ? store.project.htmlMotions.find((m) => m.id === store.selection.id)
@@ -325,6 +339,70 @@ export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
       </div>
 
       <div className="inspector-scroll">
+        {store.multiSelection.length >= 2 && (
+          <div className="inspector-section">
+            <div className="section-label">
+              <span>多选编组与对齐 ({store.multiSelection.length} 项)</span>
+              <button className="icon-btn" onClick={store.clearMultiSelection}>
+                取消
+              </button>
+            </div>
+            <div className="chip-row">
+              <button className="chip-btn active" onClick={store.groupSelectedClips}>
+                创建编组
+              </button>
+              <button className="chip-btn" onClick={() => store.alignSelectedClips('earliest')}>
+                左边缘对齐
+              </button>
+              <button className="chip-btn" onClick={() => store.alignSelectedClips('playhead')}>
+                对齐播放头
+              </button>
+              <button
+                className="chip-btn"
+                onClick={() => store.shiftClipsByDelta(store.multiSelection, -0.5)}
+              >
+                前移 0.5s
+              </button>
+              <button
+                className="chip-btn"
+                onClick={() => store.shiftClipsByDelta(store.multiSelection, 0.5)}
+              >
+                后移 0.5s
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(store.project.clipGroups?.length ?? 0) > 0 && (
+          <div className="inspector-section">
+            <div className="section-label">已创建编组 ({store.project.clipGroups?.length})</div>
+            {(store.project.clipGroups ?? []).map((grp) => (
+              <div key={grp.id} className="control-row">
+                <span className="control-label">
+                  {grp.name} ({grp.members.length} 项)
+                </span>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <button
+                    className="icon-btn"
+                    onClick={() => store.shiftClipsByDelta(grp.members, -0.5)}
+                  >
+                    -0.5s
+                  </button>
+                  <button
+                    className="icon-btn"
+                    onClick={() => store.shiftClipsByDelta(grp.members, 0.5)}
+                  >
+                    +0.5s
+                  </button>
+                  <button className="icon-btn" onClick={() => store.ungroupClipGroup(grp.id)}>
+                    解散
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         {selectedSeg && !selectedSeg.isFreezeFrame && (
           <div className="inspector-section">
             <div className="section-label">当前片段变速 ({selectedSeg.label})</div>
@@ -441,6 +519,60 @@ export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
               }
             />
           </div>
+          <div className="control-row">
+            <span className="control-label">自定义动态/图片壁纸</span>
+            <button
+              className={`chip-btn ${
+                appearance.backgroundKind === 'video-wallpaper' ||
+                appearance.backgroundKind === 'image-wallpaper'
+                  ? 'active'
+                  : ''
+              }`}
+              onClick={() => wallpaperInputRef.current?.click()}
+            >
+              导入 MP4 / 图片
+            </button>
+            <input
+              ref={wallpaperInputRef}
+              type="file"
+              accept="video/mp4,video/webm,image/png,image/jpeg,image/webp"
+              style={{ display: 'none' }}
+              onChange={handleWallpaperImport}
+            />
+          </div>
+          {(appearance.backgroundKind === 'video-wallpaper' ||
+            appearance.backgroundKind === 'image-wallpaper') && (
+            <>
+              <div className="control-row">
+                <span className="control-label">壁纸虚化</span>
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={0}
+                  max={28}
+                  value={appearance.wallpaperBlur ?? 0}
+                  onChange={(e) =>
+                    store.updateAppearance({ wallpaperBlur: Number(e.target.value) })
+                  }
+                />
+                <span className="control-value tabular">{appearance.wallpaperBlur ?? 0}px</span>
+              </div>
+              <div className="control-row">
+                <span className="control-label">壁纸不透明度</span>
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={25}
+                  max={100}
+                  value={appearance.wallpaperOpacity ?? 100}
+                  onChange={(e) =>
+                    store.updateAppearance({ wallpaperOpacity: Number(e.target.value) })
+                  }
+                />
+                <span className="control-value tabular">{appearance.wallpaperOpacity ?? 100}%</span>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="inspector-section">
@@ -534,6 +666,98 @@ export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
               onClick={() => store.updateAppearance({ cameraEnabled: !appearance.cameraEnabled })}
             />
           </div>
+          {appearance.cameraEnabled && (
+            <>
+              <div className="control-row">
+                <span className="control-label">人像自然美颜</span>
+                <button
+                  className={`switch-btn ${appearance.cameraBeautyEnabled ? 'on' : ''}`}
+                  onClick={() =>
+                    store.updateAppearance({
+                      cameraBeautyEnabled: !appearance.cameraBeautyEnabled,
+                    })
+                  }
+                />
+              </div>
+              {appearance.cameraBeautyEnabled && (
+                <>
+                  <div className="control-row">
+                    <span className="control-label">柔肤强度</span>
+                    <input
+                      type="range"
+                      className="range-slider"
+                      min={0}
+                      max={100}
+                      value={appearance.cameraSkinSmooth ?? 45}
+                      onChange={(e) =>
+                        store.updateAppearance({ cameraSkinSmooth: Number(e.target.value) })
+                      }
+                    />
+                    <span className="control-value tabular">{appearance.cameraSkinSmooth ?? 45}%</span>
+                  </div>
+                  <div className="control-row">
+                    <span className="control-label">人像提亮</span>
+                    <input
+                      type="range"
+                      className="range-slider"
+                      min={-20}
+                      max={25}
+                      value={appearance.cameraBrightness ?? 6}
+                      onChange={(e) =>
+                        store.updateAppearance({ cameraBrightness: Number(e.target.value) })
+                      }
+                    />
+                    <span className="control-value tabular">{appearance.cameraBrightness ?? 6}</span>
+                  </div>
+                  <div className="control-row">
+                    <span className="control-label">肤色暖调</span>
+                    <input
+                      type="range"
+                      className="range-slider"
+                      min={-20}
+                      max={25}
+                      value={appearance.cameraWarmth ?? 8}
+                      onChange={(e) =>
+                        store.updateAppearance({ cameraWarmth: Number(e.target.value) })
+                      }
+                    />
+                    <span className="control-value tabular">{appearance.cameraWarmth ?? 8}</span>
+                  </div>
+                </>
+              )}
+              <div className="control-row">
+                <span className="control-label">人像居中放大</span>
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={1.0}
+                  max={1.8}
+                  step={0.05}
+                  value={appearance.cameraPortraitZoom ?? 1.0}
+                  onChange={(e) =>
+                    store.updateAppearance({ cameraPortraitZoom: Number(e.target.value) })
+                  }
+                />
+                <span className="control-value tabular">
+                  {(appearance.cameraPortraitZoom ?? 1.0).toFixed(2)}x
+                </span>
+              </div>
+              <div className="control-row">
+                <span className="control-label">人像构图上下偏移</span>
+                <input
+                  type="range"
+                  className="range-slider"
+                  min={-25}
+                  max={25}
+                  value={appearance.cameraPortraitOffsetY ?? 0}
+                  onChange={(e) =>
+                    store.updateAppearance({ cameraPortraitOffsetY: Number(e.target.value) })
+                  }
+                />
+                <span className="control-value tabular">{appearance.cameraPortraitOffsetY ?? 0}%</span>
+              </div>
+            </>
+          )}
           <div className="control-row">
             <span className="control-label">主音轨音量</span>
             <input

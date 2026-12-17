@@ -103,6 +103,31 @@ export const FloatingRecorderApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [status]);
 
+
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const startRef = useRef<() => void>(() => {});
+  const stopRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let unlisten: (() => void) | null = null;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen('global-hotkey-record', () => {
+          if (statusRef.current === 'idle') startRef.current();
+          else if (statusRef.current === 'recording') void stopRef.current();
+        })
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const allSources = customArea ? [customArea, ...sources] : sources;
   const activeSource = allSources.find((s) => s.id === selectedId) ?? allSources[0];
   const defaultMicName = audioDevices.find((d) => d.kind === 'mic')?.name ?? null;
@@ -235,6 +260,9 @@ export const FloatingRecorderApp: React.FC = () => {
       setStatus('idle');
     }
   };
+
+  startRef.current = handleStart;
+  stopRef.current = handleStop;
 
   return (
     <div

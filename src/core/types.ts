@@ -140,13 +140,28 @@ export interface RecordingMarker {
   label: string;
 }
 
+export type GroupableClipKind = 'zoom' | 'screen3d' | 'motion' | 'subtitle' | 'mask';
+
+export interface ClipGroupMember {
+  kind: GroupableClipKind;
+  id: string;
+}
+
+export interface ClipGroup {
+  id: string;
+  name: string;
+  members: ClipGroupMember[];
+}
+
 export type BackgroundStyleKind =
   | 'fluid-ocean'
   | 'warm-sand'
   | 'graphite-studio'
   | 'aurora-mist'
   | 'sunset-terracotta'
-  | 'solid';
+  | 'solid'
+  | 'image-wallpaper'
+  | 'video-wallpaper';
 
 export type WindowMockupKind = 'none' | 'macos' | 'windows11' | 'minimal-glass';
 export type AspectRatioPreset = '16:9' | '9:16' | '1:1' | '4:3';
@@ -157,6 +172,9 @@ export interface SceneAppearance {
   backgroundKind: BackgroundStyleKind;
   solidColor: string;
   animatedBackground: boolean;
+  wallpaperUrl?: string | null;
+  wallpaperBlur?: number; // 0..32 px
+  wallpaperOpacity?: number; // 20..100 %
   padding: number; // 0..160
   cornerRadius: number; // 0..36
   shadowStrength: number; // 0..100
@@ -171,6 +189,12 @@ export interface SceneAppearance {
   cameraSize: number; // 12..36 (%)
   cameraShape: 'circle' | 'rounded';
   cameraMirror: boolean;
+  cameraBeautyEnabled?: boolean;
+  cameraSkinSmooth?: number; // 0..100
+  cameraBrightness?: number; // -30..30
+  cameraWarmth?: number; // -30..30
+  cameraPortraitZoom?: number; // 1.0..1.8
+  cameraPortraitOffsetY?: number; // -25..25 (%)
   audioVolume: number; // 0..150 (%)
   voiceDucking: boolean;
   openingTransition: OpeningTransitionKind;
@@ -239,5 +263,6 @@ export interface ProjectState {
   htmlMotions: HTMLMotionOverlay[];
   masks: BlurSpotlightMask[];
   markers: RecordingMarker[];
+  clipGroups?: ClipGroup[];
   appearance: SceneAppearance;
 }

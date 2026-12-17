@@ -36,6 +36,8 @@ export const App: React.FC = () => {
   const store = useEditorStore();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const wallpaperVideoRef = useRef<HTMLVideoElement | null>(null);
+  const wallpaperImageRef = useRef<HTMLImageElement | null>(null);
 
   const [showPerformance, setShowPerformance] = useState(false);
   const [showExport, setShowExport] = useState(false);
@@ -317,6 +319,8 @@ export const App: React.FC = () => {
           store={store}
           videoRef={videoRef}
           cameraVideoRef={cameraVideoRef}
+          wallpaperVideoRef={wallpaperVideoRef}
+          wallpaperImageRef={wallpaperImageRef}
           resourceStats={resourceStats}
           onFpsSample={handleFpsSample}
         />
@@ -338,6 +342,8 @@ export const App: React.FC = () => {
           store={store}
           videoRef={videoRef}
           cameraVideoRef={cameraVideoRef}
+          wallpaperVideoRef={wallpaperVideoRef}
+          wallpaperImageRef={wallpaperImageRef}
           onClose={() => setShowExport(false)}
         />
       )}

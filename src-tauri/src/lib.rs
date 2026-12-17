@@ -396,6 +396,31 @@ pub fn run() {
             if let Some(memo) = app.get_webview_window("memo") {
                 let _ = window_affinity::set_window_capture_exclusion(&memo, true);
             }
+            // Background Win32 global hotkey watcher (Ctrl+Alt+R toggles recording from any app)
+            #[cfg(target_os = "windows")]
+            {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetAsyncKeyState, VK_CONTROL, VK_MENU,
+                    };
+                    let mut was_pressed = false;
+                    loop {
+                        let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0 };
+                        let alt = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16) & 0x8000 != 0 };
+                        let r_key = unsafe { (GetAsyncKeyState(0x52) as u16) & 0x8000 != 0 };
+                        let pressed = ctrl && alt && r_key;
+                        if pressed && !was_pressed {
+                            if let Some(rec) = app_handle.get_webview_window("recorder") {
+                                let _ = rec.show();
+                                let _ = rec.emit("global-hotkey-record", ());
+                            }
+                        }
+                        was_pressed = pressed;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

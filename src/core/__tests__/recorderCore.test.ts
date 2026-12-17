@@ -24,6 +24,11 @@ import {
   serializeProjectForDisk,
 } from '../projectPersistence';
 import { removeSilencesFromSegments } from '../silenceCut';
+import {
+  alignAndSplitLongSubtitles,
+  findSpeechFillers,
+  findSpeechRepeats,
+} from '../speechAnalysis';
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../srt';
 import {
   getTotalOutputDuration,
@@ -201,5 +206,27 @@ describe('RecorderCore ported math & assertions', () => {
     expect(cut[1].sourceStart).toBeCloseTo(4.9, 3);
     expect(cut[1].sourceDuration).toBeCloseTo(5.1, 3);
     expect(getTotalOutputDuration(cut)).toBeCloseTo(8.2, 3);
+  });
+
+  it('detects lexical repeated takes (upstream SpeechRepeatEvidence port), fillers, and splits long subtitles', () => {
+    const cues = [
+      { id: 'c1', startTime: 0, endTime: 2.0, primaryText: '今天我们演示一下自动运镜功能' },
+      { id: 'c2', startTime: 2.2, endTime: 3.0, primaryText: '呃 那个 重新来一遍' },
+      { id: 'c3', startTime: 3.2, endTime: 5.5, primaryText: '今天我们演示一下自动运镜功能，并且展示导出速度有多快，最后看下成品效果。' },
+    ];
+    const repeats = findSpeechRepeats(cues);
+    expect(repeats.length).toBeGreaterThanOrEqual(1);
+    expect(repeats[0].text).toContain('今天我们演示一下自动运镜功能');
+    expect(repeats[0].firstCueIndex).toBe(0);
+    expect(repeats[0].secondCueIndex).toBe(2);
+
+    const fillers = findSpeechFillers(cues);
+    expect(fillers.length).toBeGreaterThanOrEqual(1);
+    expect(fillers[0].cueIndex).toBe(1);
+
+    let seq = 1;
+    const aligned = alignAndSplitLongSubtitles(cues, 18, () => `al-${seq++}`);
+    expect(aligned.length).toBeGreaterThan(cues.length);
+    expect(aligned.every((c) => c.primaryText.length <= 18)).toBe(true);
   });
 });

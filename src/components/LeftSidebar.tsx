@@ -5,6 +5,13 @@ import {
   stopMcpServer,
   type McpServerStatus,
 } from '../bridge/nativeBridge';
+import {
+  alignAndSplitLongSubtitles,
+  findSpeechFillers,
+  findSpeechRepeats,
+  type SpeechFillerMatch,
+  type SpeechRepeatMatch,
+} from '../core/speechAnalysis';
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../core/srt';
 import type { AspectRatioPreset, BackgroundStyleKind, HTMLMotionOverlay } from '../core/types';
 import {
@@ -42,6 +49,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
 
   const [aiInput, setAiInput] = useState('');
   const [aiMessages, setAiMessages] = useState<AiMessage[]>([]);
+  const [repeatMatches, setRepeatMatches] = useState<SpeechRepeatMatch[]>([]);
+  const [fillerMatches, setFillerMatches] = useState<SpeechFillerMatch[]>([]);
+  const [speechChecked, setSpeechChecked] = useState(false);
 
   useEffect(() => {
     void getMcpStatus().then(setMcpStatus);
@@ -311,6 +321,120 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                 使用 AI 面板配置的 OpenAI / Groq / SiliconFlow / 本地 Whisper 接口转录真实音轨。
               </div>
             </div>
+
+            <div className="chip-row">
+              <button
+                className="chip-btn"
+                disabled={store.project.subtitles.length === 0}
+                onClick={() => {
+                  const aligned = alignAndSplitLongSubtitles(
+                    store.project.subtitles,
+                    22,
+                    () => nextUid('sub')
+                  );
+                  store.replaceSubtitles(aligned);
+                  store.flashNotice(`已完成长句智能断句对齐（共 ${aligned.length} 条）`);
+                }}
+              >
+                智能断句对齐
+              </button>
+              <button
+                className="chip-btn"
+                disabled={store.project.subtitles.length === 0}
+                onClick={() => {
+                  const reps = findSpeechRepeats(store.project.subtitles);
+                  const fils = findSpeechFillers(store.project.subtitles);
+                  setRepeatMatches(reps);
+                  setFillerMatches(fils);
+                  setSpeechChecked(true);
+                  store.flashNotice(`检测到 ${reps.length} 处重复句 · ${fils.length} 处口癖词`);
+                }}
+              >
+                重复/口误检测
+              </button>
+            </div>
+
+            {speechChecked && (
+              <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div className="section-label">
+                  <span>
+                    口误审核 ({repeatMatches.length} 重复 / {fillerMatches.length} 口癖)
+                  </span>
+                  <button className="icon-btn" onClick={() => setSpeechChecked(false)}>
+                    收起
+                  </button>
+                </div>
+                {repeatMatches.length === 0 && fillerMatches.length === 0 ? (
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                    当前字幕中未检测到明显重录重复句或口癖词。
+                  </div>
+                ) : (
+                  <>
+                    {repeatMatches.slice(0, 6).map((m) => (
+                      <div
+                        key={m.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          fontSize: 11,
+                        }}
+                      >
+                        <button
+                          className="icon-btn"
+                          style={{ flex: 1, justifyContent: 'flex-start', overflow: 'hidden' }}
+                          onClick={() => store.setCurrentTime(m.firstStart)}
+                          title={`第1次 ${m.firstStart.toFixed(1)}s / 第2次 ${m.secondStart.toFixed(1)}s`}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            重复「{m.text}」({m.firstStart.toFixed(1)}s)
+                          </span>
+                        </button>
+                        <button
+                          className="chip-btn"
+                          onClick={() => {
+                            store.cutSourceTimeRange(m.firstStart, m.firstEnd, '前次重复句');
+                            setRepeatMatches((prev) => prev.filter((x) => x.id !== m.id));
+                          }}
+                        >
+                          剪除前次
+                        </button>
+                      </div>
+                    ))}
+                    {fillerMatches.slice(0, 5).map((f) => (
+                      <div
+                        key={f.id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          fontSize: 11,
+                        }}
+                      >
+                        <button
+                          className="icon-btn"
+                          style={{ flex: 1, justifyContent: 'flex-start' }}
+                          onClick={() => store.setCurrentTime(f.start)}
+                        >
+                          口癖「{f.word}」({f.start.toFixed(1)}s)
+                        </button>
+                        <button
+                          className="chip-btn"
+                          onClick={() => {
+                            store.cutSourceTimeRange(f.start, f.end, `口癖「${f.word}」`);
+                            setFillerMatches((prev) => prev.filter((x) => x.id !== f.id));
+                          }}
+                        >
+                          剪除
+                        </button>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
 
             <div className="control-row">
               <button className="chip-btn" onClick={() => srtInputRef.current?.click()}>

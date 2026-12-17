@@ -37,7 +37,9 @@ export async function exportProject(
   perf: PerformanceConfig,
   videoElement: HTMLVideoElement | null,
   onProgress: (percent: number, message: string) => void,
-  cameraVideoElement: HTMLVideoElement | null = null
+  cameraVideoElement: HTMLVideoElement | null = null,
+  wallpaperVideoElement: HTMLVideoElement | null = null,
+  wallpaperImageElement: HTMLImageElement | null = null
 ): Promise<{ filename: string; downloadUrl?: string; nativePath?: string }> {
   const totalDuration = Math.max(0.5, getTotalOutputDuration(project.segments));
 
@@ -92,11 +94,21 @@ export async function exportProject(
     for (let f = 0; f < totalFrames; f++) {
       const outTime = f / request.fps;
       const hit = mapOutputTimeToSource(project.segments, outTime);
+      const wpSeek =
+        project.appearance.backgroundKind === 'video-wallpaper' &&
+        wallpaperVideoElement &&
+        Number.isFinite(wallpaperVideoElement.duration) &&
+        wallpaperVideoElement.duration > 0.1
+          ? seekVideoExact(wallpaperVideoElement, outTime % wallpaperVideoElement.duration)
+          : Promise.resolve();
       if (hit && !project.isDemoMode) {
         await Promise.all([
           seekVideoExact(videoElement, hit.sourceTime),
           seekVideoExact(cameraVideoElement, hit.sourceTime),
+          wpSeek,
         ]);
+      } else {
+        await wpSeek;
       }
 
       renderCompositeFrame(ctx, evenW, evenH, project, {
@@ -105,6 +117,8 @@ export async function exportProject(
         blurRadiusFactor: 1,
         videoElement,
         cameraVideoElement,
+        wallpaperVideoElement,
+        wallpaperImageElement,
         includeHtmlMotionsOnCanvas: true,
       });
 

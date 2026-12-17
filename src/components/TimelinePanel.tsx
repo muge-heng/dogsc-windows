@@ -149,6 +149,14 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
     ...store.project.markers.map((m) => m.time),
   ];
 
+  const isMultiSelected = (kind: string, id: string) =>
+    store.multiSelection.some((m) => m.kind === kind && m.id === id);
+
+  const isGrouped = (kind: string, id: string) =>
+    (store.project.clipGroups ?? []).some((g) =>
+      g.members.some((m) => m.kind === kind && m.id === id)
+    );
+
   const snapIfEnabled = (t: number) =>
     store.magneticSnap ? snapTimeToTargets(t, snapTargets, 0.16) : t;
 
@@ -320,6 +328,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
             <IconTrash size={13} />
             <span>删剪</span>
           </button>
+          {store.multiSelection.length >= 2 && (
+            <>
+              <button className="chip-btn active" onClick={store.groupSelectedClips}>
+                编组 ({store.multiSelection.length})
+              </button>
+              <button
+                className="chip-btn"
+                onClick={() => store.alignSelectedClips('earliest')}
+              >
+                左对齐
+              </button>
+            </>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -426,7 +447,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                 <div
                   key={sub.id}
                   className={`clip-block clip-subtitle ${
-                    store.selection.kind === 'subtitle' && store.selection.id === sub.id
+                    (store.selection.kind === 'subtitle' && store.selection.id === sub.id) || isMultiSelected('subtitle', sub.id)
                       ? 'selected'
                       : ''
                   }`}
@@ -437,7 +458,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                   onMouseDown={(e) =>
                     beginDrag(e, 'subtitle', sub.id, 'move', sub.startTime, sub.endTime)
                   }
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      store.toggleMultiSelect('subtitle', sub.id);
+                      return;
+                    }
+                    store.clearMultiSelection();
                     store.setSelection({ kind: 'subtitle', id: sub.id });
                     store.setCurrentTime(sub.startTime + 0.05);
                   }}
@@ -467,7 +493,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                 <div
                   key={mo.id}
                   className={`clip-block clip-motion ${
-                    store.selection.kind === 'motion' && store.selection.id === mo.id
+                    (store.selection.kind === 'motion' && store.selection.id === mo.id) || isMultiSelected('motion', mo.id)
                       ? 'selected'
                       : ''
                   }`}
@@ -478,7 +504,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                   onMouseDown={(e) =>
                     beginDrag(e, 'motion', mo.id, 'move', mo.startTime, mo.endTime)
                   }
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      store.toggleMultiSelect('motion', mo.id);
+                      return;
+                    }
+                    store.clearMultiSelection();
                     store.setSelection({ kind: 'motion', id: mo.id });
                     store.setCurrentTime(mo.startTime + 0.1);
                   }}
@@ -489,7 +520,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                       beginDrag(e, 'motion', mo.id, 'resize-left', mo.startTime, mo.endTime)
                     }
                   />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{mo.name}</span>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{mo.name}{isGrouped('motion', mo.id) ? ' · 组' : ''}</span>
                   <div
                     className="clip-resize-handle right"
                     onMouseDown={(e) =>
@@ -652,14 +683,19 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                 <div
                   key={z.id}
                   className={`clip-block clip-zoom ${
-                    store.selection.kind === 'zoom' && store.selection.id === z.id ? 'selected' : ''
+                    (store.selection.kind === 'zoom' && store.selection.id === z.id) || isMultiSelected('zoom', z.id) ? 'selected' : ''
                   }`}
                   style={{
                     left: z.startTime * pxPerSec,
                     width: Math.max(28, (z.endTime - z.startTime) * pxPerSec),
                   }}
                   onMouseDown={(e) => beginDrag(e, 'zoom', z.id, 'move', z.startTime, z.endTime)}
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      store.toggleMultiSelect('zoom', z.id);
+                      return;
+                    }
+                    store.clearMultiSelection();
                     store.setSelection({ kind: 'zoom', id: z.id });
                     store.setCurrentTime(z.startTime + 0.15);
                   }}
@@ -671,7 +707,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                     }
                   />
                   <span className="tabular" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {z.scale.toFixed(1)}x · {z.origin === 'automatic' ? '自动' : '手动'}
+                    {z.scale.toFixed(1)}x · {z.origin === 'automatic' ? '自动' : '手动'}{isGrouped('zoom', z.id) ? ' · 组' : ''}
                   </span>
                   <div
                     className="clip-resize-handle right"
@@ -689,7 +725,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                 <div
                   key={c.id}
                   className={`clip-block clip-3d ${
-                    store.selection.kind === 'screen3d' && store.selection.id === c.id
+                    (store.selection.kind === 'screen3d' && store.selection.id === c.id) || isMultiSelected('screen3d', c.id)
                       ? 'selected'
                       : ''
                   }`}
@@ -700,7 +736,12 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                   onMouseDown={(e) =>
                     beginDrag(e, 'screen3d', c.id, 'move', c.startTime, c.startTime + c.duration)
                   }
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (e.shiftKey) {
+                      store.toggleMultiSelect('screen3d', c.id);
+                      return;
+                    }
+                    store.clearMultiSelection();
                     store.setSelection({ kind: 'screen3d', id: c.id });
                     store.setCurrentTime(c.startTime + 0.2);
                   }}
@@ -719,7 +760,7 @@ export const TimelinePanel: React.FC<TimelinePanelProps> = ({ store }) => {
                     }
                   />
                   <span className="tabular" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    3D · {c.duration.toFixed(1)}s
+                    3D · {c.duration.toFixed(1)}s{isGrouped('screen3d', c.id) ? ' · 组' : ''}
                   </span>
                   <div
                     className="clip-resize-handle right"
