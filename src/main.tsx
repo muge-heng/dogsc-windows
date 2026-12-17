@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import { AreaPickerApp } from './components/AreaPickerApp';
 import { FloatingRecorderApp } from './components/FloatingRecorderApp';
+import { MemoWindowApp } from './components/MemoWindowApp';
 import './styles/tokens.css';
 import './styles/editor.css';
 
@@ -14,6 +15,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       <FloatingRecorderApp />
     ) : windowMode === 'area-picker' ? (
       <AreaPickerApp />
+    ) : windowMode === 'memo' ? (
+      <MemoWindowApp />
     ) : (
       <App />
     )}

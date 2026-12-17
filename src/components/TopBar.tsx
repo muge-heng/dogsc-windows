@@ -6,6 +6,7 @@ import {
   showRecorderIsland,
   startDraggingCurrentWindow,
   toggleMaximizeCurrentWindow,
+  toggleMemoWindow,
 } from '../bridge/nativeBridge';
 import { estimatePerformanceScore } from '../core/performance';
 import type { EditorStore } from '../store/editorStore';
@@ -24,12 +25,14 @@ interface TopBarProps {
   store: EditorStore;
   onOpenPerformance: () => void;
   onOpenExport: () => void;
+  onOpenShortcuts: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   store,
   onOpenPerformance,
   onOpenExport,
+  onOpenShortcuts,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const perfScore = estimatePerformanceScore(store.performanceConfig);
@@ -57,6 +60,14 @@ export const TopBar: React.FC<TopBarProps> = ({
       void showRecorderIsland();
     } else {
       store.flashNotice('桌面悬浮录制岛仅在原生 Windows 11 客户端中运行');
+    }
+  };
+
+  const handleMemoTrigger = () => {
+    if (isNative) {
+      void toggleMemoWindow();
+    } else {
+      store.flashNotice('防录屏悬浮提词器仅在原生 Windows 11 客户端中运行');
     }
   };
 
@@ -108,6 +119,13 @@ export const TopBar: React.FC<TopBarProps> = ({
         </button>
         <button
           className="icon-btn"
+          onClick={handleMemoTrigger}
+          title="打开或隐藏防录屏悬浮提词器"
+        >
+          <span>提词器</span>
+        </button>
+        <button
+          className="icon-btn"
           onClick={() => fileInputRef.current?.click()}
           title="导入本地视频 (MP4 / WebM / MOV)"
         >
@@ -132,6 +150,14 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className={`perf-dot ${perfScore.loadTier}`} />
           <IconGauge size={14} />
           <span>性能 · {perfScore.label}</span>
+        </button>
+
+        <button
+          className="icon-btn"
+          onClick={onOpenShortcuts}
+          title="快捷键速查表 (Ctrl+/)"
+        >
+          <span>快捷键</span>
         </button>
 
         <button

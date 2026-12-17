@@ -19,6 +19,23 @@ export interface CompositorRenderOptions {
   includeHtmlMotionsOnCanvas?: boolean;
 }
 
+// Reusable offscreen buffer for true trapezoidal 3D perspective slice projection
+let offscreenCardCanvas: HTMLCanvasElement | null = null;
+
+function getOffscreenCardCanvas(w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!offscreenCardCanvas) {
+    offscreenCardCanvas = document.createElement('canvas');
+  }
+  const cw = Math.max(2, Math.ceil(w));
+  const ch = Math.max(2, Math.ceil(h));
+  if (offscreenCardCanvas.width !== cw || offscreenCardCanvas.height !== ch) {
+    offscreenCardCanvas.width = cw;
+    offscreenCardCanvas.height = ch;
+  }
+  return offscreenCardCanvas;
+}
+
 export function getAspectDimensions(
   aspect: AspectRatioPreset,
   baseHeight: number
@@ -91,7 +108,6 @@ function drawBackground(
     grad.addColorStop(0.5, '#1F4E5F');
     grad.addColorStop(1, '#1A2639');
   } else {
-    // sunset-terracotta
     grad.addColorStop(0, '#3B231E');
     grad.addColorStop(0.5, '#8A462E');
     grad.addColorStop(1, '#291815');
@@ -99,7 +115,6 @@ function drawBackground(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Subtle organic fluid glow orb (restrained, matching DogSC official screenshot)
   const orb = ctx.createRadialGradient(
     w * (0.28 + drift),
     h * (0.3 + driftY),
@@ -122,11 +137,6 @@ function drawBackground(
   ctx.fillRect(0, 0, w, h);
 }
 
-/**
- * Procedural high-clarity Windows 11 desktop demo surface so the user immediately
- * experiences smooth auto-zoom, cursor tracking, 3D tilt, and editing without needing
- * to import a file first.
- */
 function drawDemoDesktopContent(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -135,21 +145,18 @@ function drawDemoDesktopContent(
   h: number,
   sourceTime: number
 ) {
-  // Clean editorial desktop workspace mockup
   const bg = ctx.createLinearGradient(x, y, x + w, y + h);
   bg.addColorStop(0, '#F7F6F2');
   bg.addColorStop(1, '#ECEAE2');
   ctx.fillStyle = bg;
   ctx.fillRect(x, y, w, h);
 
-  // Sidebar
   const sbW = w * 0.22;
   ctx.fillStyle = '#FAFAF8';
   ctx.fillRect(x, y, sbW, h);
   ctx.fillStyle = 'rgba(28,28,27,0.08)';
   ctx.fillRect(x + sbW, y, 1, h);
 
-  // Sidebar items
   const navLabels = ['概览工作台', '自动运镜引擎', '性能调控中心', '硬件编码导出', '本地字幕库'];
   const activeIdx = Math.floor((sourceTime / 4.4) % navLabels.length);
   ctx.font = `500 ${Math.max(11, Math.round(h * 0.024))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
@@ -169,7 +176,6 @@ function drawDemoDesktopContent(
     ctx.fillText(lbl, x + sbW * 0.16, iy + h * 0.012);
   });
 
-  // Main content cards
   const mx = x + sbW + w * 0.04;
   const mw = w - sbW - w * 0.08;
   ctx.fillStyle = '#1C1C1B';
@@ -184,7 +190,6 @@ function drawDemoDesktopContent(
     y + h * 0.175
   );
 
-  // 3 KPI cards
   const cardW = (mw - w * 0.03) / 3;
   const cardH = h * 0.21;
   const cardY = y + h * 0.23;
@@ -215,7 +220,6 @@ function drawDemoDesktopContent(
     ctx.fillText(c.sub, cx + cardW * 0.09, cardY + cardH * 0.85);
   });
 
-  // Live animated waveform / curve card below
   const chartY = cardY + cardH + h * 0.05;
   const chartH = h * 0.42;
   drawRoundedRectPath(ctx, mx, chartY, mw, chartH, 14);
@@ -228,7 +232,6 @@ function drawDemoDesktopContent(
   ctx.font = `600 ${Math.max(12, Math.round(h * 0.025))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
   ctx.fillText('实时运镜弹簧包络与性能曲线', mx + mw * 0.035, chartY + chartH * 0.17);
 
-  // Draw crisp smooth curve
   ctx.beginPath();
   const plotX = mx + mw * 0.04;
   const plotW = mw * 0.92;
@@ -274,18 +277,14 @@ function drawWindowMockupChrome(
       ctx.fill();
     });
   } else if (kind === 'windows11') {
-    // Win11 minimal window controls on right
     ctx.strokeStyle = '#555450';
     ctx.lineWidth = 1.2;
     const cy = y + chromeH / 2;
-    // Minimize
     ctx.beginPath();
     ctx.moveTo(x + w - 76, cy);
     ctx.lineTo(x + w - 66, cy);
     ctx.stroke();
-    // Maximize
     ctx.strokeRect(x + w - 50, cy - 4.5, 9, 9);
-    // Close
     ctx.beginPath();
     ctx.moveTo(x + w - 26, cy - 4.5);
     ctx.lineTo(x + w - 17, cy + 4.5);
@@ -340,7 +339,6 @@ function drawCursorAndRipple(
     ctx.lineWidth = 2;
     ctx.stroke();
   } else {
-    // Crisp high-DPI pointer arrow
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(0, 19);
@@ -362,6 +360,54 @@ function drawCursorAndRipple(
     ctx.stroke();
   }
   ctx.restore();
+}
+
+/**
+ * True perspective foreshortening projection for Canvas2D:
+ * slices the rendered screen card into vertical strips (for yaw) with per-strip depth
+ * scaling z = 1 / (1 - x_norm * sin(yaw) * perspective) so the near edge genuinely grows
+ * larger and the far edge shrinks with authentic 3D trapezoidal perspective.
+ */
+function drawPerspectiveCard(
+  ctx: CanvasRenderingContext2D,
+  cardSurface: HTMLCanvasElement,
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number,
+  yawRad: number,
+  pitchRad: number,
+  perspective: number
+) {
+  const slices = 36;
+  const srcSliceW = cardSurface.width / slices;
+  const pFactor = Math.max(0.2, Math.min(1.2, perspective)) * 0.42;
+  const cosYaw = Math.max(0.55, Math.cos(yawRad));
+  const sinYaw = Math.sin(yawRad);
+  const sinPitch = Math.sin(pitchRad);
+  const projW = cardW * cosYaw;
+  const startX = cardX + (cardW - projW) / 2;
+  const dstSliceW = projW / slices;
+
+  for (let i = 0; i < slices; i++) {
+    const u0 = (i + 0.5) / slices - 0.5; // -0.5 .. 0.5
+    const depthScale = 1 / Math.max(0.65, 1 - u0 * sinYaw * pFactor * 1.85);
+    const sliceH = cardH * depthScale * Math.max(0.76, Math.cos(pitchRad));
+    const sliceY = cardY + (cardH - sliceH) / 2 + u0 * sinPitch * cardH * 0.14;
+    const sliceX = startX + i * dstSliceW;
+
+    ctx.drawImage(
+      cardSurface,
+      i * srcSliceW,
+      0,
+      srcSliceW + 0.8,
+      cardSurface.height,
+      sliceX,
+      sliceY,
+      dstSliceW + 0.8,
+      sliceH
+    );
+  }
 }
 
 export function renderCompositeFrame(
@@ -393,10 +439,24 @@ export function renderCompositeFrame(
     appearance.openingDuration
   );
 
+  // Sample previous frame (~16ms earlier) to compute real camera motion velocity for motion blur
+  const prevCamera = evaluateCameraFrame(
+    project.zoomClips,
+    project.screen3DClips,
+    Math.max(0, outputTime - 0.016),
+    cursorState.position,
+    appearance.openingTransition,
+    appearance.openingDuration
+  );
+  const scaleVel = Math.abs(camera.zoomScale - prevCamera.zoomScale) * 60;
+  const panVelX = (camera.zoomFocus.x - prevCamera.zoomFocus.x) * 60;
+  const panVelY = (camera.zoomFocus.y - prevCamera.zoomFocus.y) * 60;
+  const yawVel = Math.abs(camera.screen3D.rotationY - prevCamera.screen3D.rotationY) * 60;
+  const motionSpeed = Math.hypot(panVelX * 2.4, panVelY * 2.4, scaleVel * 1.4, yawVel * 0.08);
+
   const mapped = mapOutputTimeToSource(project.segments, outputTime);
   const sourceTime = mapped ? mapped.sourceTime : outputTime;
 
-  // Compute fitted card rectangle
   const padRatio = appearance.padding / 1080;
   const padPx = Math.min(width, height) * padRatio;
   const chromeH = appearance.mockup === 'none' ? 0 : Math.max(24, Math.round(height * 0.036));
@@ -420,31 +480,134 @@ export function renderCompositeFrame(
   const cardX = (width - cardW) / 2;
   const cardY = (height - cardH) / 2;
 
-  ctx.save();
-  ctx.globalAlpha = camera.openingOpacity;
-
-  // Apply Zoom + 3D perspective approximation in Canvas2D (guaranteed 60fps & zero WebGL context loss)
   const totalScale = camera.zoomScale * camera.screen3D.scale * camera.openingScale;
-  const yawRad = ((camera.screen3D.rotationY + camera.openingTiltY) * Math.PI) / 180;
-  const pitchRad = (camera.screen3D.rotationX * Math.PI) / 180;
+  const yawDeg = camera.screen3D.rotationY + camera.openingTiltY;
+  const pitchDeg = camera.screen3D.rotationX;
+  const yawRad = (yawDeg * Math.PI) / 180;
+  const pitchRad = (pitchDeg * Math.PI) / 180;
   const rollRad = (camera.screen3D.rotationZ * Math.PI) / 180;
+  const useTruePerspective = Math.abs(yawDeg) > 0.6 || Math.abs(pitchDeg) > 0.6;
 
   const anchorX = cardX + contentW * camera.zoomFocus.x;
   const anchorY = cardY + chromeH + contentH * camera.zoomFocus.y;
+  const scaledRadius = (appearance.cornerRadius / 1080) * height;
+
+  const renderCardInterior = (
+    targetCtx: CanvasRenderingContext2D,
+    ox: number,
+    oy: number
+  ) => {
+    targetCtx.save();
+    drawRoundedRectPath(targetCtx, ox, oy, cardW, cardH, scaledRadius);
+    targetCtx.clip();
+
+    drawWindowMockupChrome(
+      targetCtx,
+      ox,
+      oy,
+      cardW,
+      chromeH,
+      appearance.mockup,
+      appearance.mockupTitle
+    );
+
+    const contentX = ox;
+    const contentY = oy + chromeH;
+
+    const segCrop = mapped?.segment.crop;
+    const drawSourceVideo = () => {
+      if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
+        if (segCrop && videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
+          const sx = Math.max(0, segCrop.x) * videoElement.videoWidth;
+          const sy = Math.max(0, segCrop.y) * videoElement.videoHeight;
+          const sw = Math.max(0.05, Math.min(1 - segCrop.x, segCrop.width)) * videoElement.videoWidth;
+          const sh = Math.max(0.05, Math.min(1 - segCrop.y, segCrop.height)) * videoElement.videoHeight;
+          targetCtx.drawImage(videoElement, sx, sy, sw, sh, contentX, contentY, contentW, contentH);
+        } else {
+          targetCtx.drawImage(videoElement, contentX, contentY, contentW, contentH);
+        }
+      } else {
+        drawDemoDesktopContent(targetCtx, contentX, contentY, contentW, contentH, sourceTime);
+      }
+    };
+    drawSourceVideo();
+
+    for (const mask of project.masks) {
+      if (outputTime < mask.startTime || outputTime > mask.endTime) continue;
+      const mx = contentX + mask.x * contentW;
+      const my = contentY + mask.y * contentH;
+      const mw = mask.width * contentW;
+      const mh = mask.height * contentH;
+
+      if (mask.mode === 'blur') {
+        targetCtx.save();
+        drawRoundedRectPath(targetCtx, mx, my, mw, mh, mask.cornerRadius);
+        targetCtx.clip();
+        targetCtx.filter = `blur(${Math.max(4, Math.round((mask.strength / 100) * 16 * blurRadiusFactor))}px)`;
+        drawSourceVideo();
+        targetCtx.filter = 'none';
+        targetCtx.fillStyle = 'rgba(255,255,255,0.14)';
+        targetCtx.fillRect(mx, my, mw, mh);
+        targetCtx.restore();
+      } else {
+        targetCtx.save();
+        targetCtx.fillStyle = `rgba(10, 10, 12, ${((mask.strength / 100) * 0.58).toFixed(3)})`;
+        targetCtx.beginPath();
+        targetCtx.rect(contentX, contentY, contentW, contentH);
+        targetCtx.rect(mx + mw, my, -mw, mh);
+        targetCtx.fill('evenodd');
+        targetCtx.strokeStyle = 'rgba(255,255,255,0.45)';
+        targetCtx.lineWidth = 1.5;
+        targetCtx.strokeRect(mx, my, mw, mh);
+        targetCtx.restore();
+      }
+    }
+
+    if (cursorState.visible) {
+      const px = contentX + cursorState.position.x * contentW;
+      const py = contentY + cursorState.position.y * contentH;
+      drawCursorAndRipple(
+        targetCtx,
+        px,
+        py,
+        appearance.cursorScale * (height / 720),
+        appearance.cursorStyle,
+        cursorState.clickRippleProgress,
+        appearance.clickFeedback
+      );
+    }
+
+    targetCtx.restore();
+
+    drawRoundedRectPath(targetCtx, ox, oy, cardW, cardH, scaledRadius);
+    targetCtx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    targetCtx.lineWidth = 1;
+    targetCtx.stroke();
+  };
+
+  // Render card into offscreen buffer when using true 3D perspective projection or velocity motion blur
+  const needsOffscreen = useTruePerspective || motionSpeed > 0.32;
+  let offscreen: HTMLCanvasElement | null = null;
+  if (needsOffscreen) {
+    offscreen = getOffscreenCardCanvas(cardW, cardH);
+    if (offscreen) {
+      const octx = offscreen.getContext('2d');
+      if (octx) {
+        octx.clearRect(0, 0, offscreen.width, offscreen.height);
+        renderCardInterior(octx, 0, 0);
+      }
+    }
+  }
+
+  ctx.save();
+  ctx.globalAlpha = camera.openingOpacity;
 
   ctx.translate(width / 2 + camera.openingOffsetX, height / 2);
   ctx.rotate(rollRad);
-  // Subtle perspective skew/foreshortening for authentic 3D tilt feel
-  const scaleX = Math.max(0.7, Math.cos(yawRad));
-  const scaleY = Math.max(0.72, Math.cos(pitchRad));
-  const skewY = Math.sin(yawRad) * 0.14;
-  const skewX = Math.sin(pitchRad) * 0.1;
-  ctx.transform(scaleX, skewY, skewX, scaleY, 0, 0);
   ctx.scale(totalScale, totalScale);
   ctx.translate(-anchorX, -anchorY);
 
   // Drop shadow behind screen card
-  const scaledRadius = (appearance.cornerRadius / 1080) * height;
   ctx.save();
   if (appearance.shadowStrength > 0) {
     const s = appearance.shadowStrength / 100;
@@ -452,94 +615,60 @@ export function renderCompositeFrame(
     ctx.shadowBlur = Math.max(8, height * 0.05 * s * blurRadiusFactor);
     ctx.shadowOffsetY = height * 0.018 * s;
   }
-  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
+  const shadowW = useTruePerspective ? cardW * Math.max(0.58, Math.cos(yawRad)) : cardW;
+  const shadowX = cardX + (cardW - shadowW) / 2;
+  drawRoundedRectPath(ctx, shadowX, cardY, shadowW, cardH, scaledRadius);
   ctx.fillStyle = '#141413';
   ctx.fill();
   ctx.restore();
 
-  // Clip rounded screen card
-  ctx.save();
-  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
-  ctx.clip();
-
-  drawWindowMockupChrome(
-    ctx,
-    cardX,
-    cardY,
-    cardW,
-    chromeH,
-    appearance.mockup,
-    appearance.mockupTitle
-  );
-
-  const contentX = cardX;
-  const contentY = cardY + chromeH;
-
-  if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
-    ctx.drawImage(videoElement, contentX, contentY, contentW, contentH);
-  } else {
-    drawDemoDesktopContent(ctx, contentX, contentY, contentW, contentH, sourceTime);
-  }
-
-  // Blur / Spotlight masks active at outputTime
-  for (const mask of project.masks) {
-    if (outputTime < mask.startTime || outputTime > mask.endTime) continue;
-    const mx = contentX + mask.x * contentW;
-    const my = contentY + mask.y * contentH;
-    const mw = mask.width * contentW;
-    const mh = mask.height * contentH;
-
-    if (mask.mode === 'blur') {
+  // Velocity-driven directional motion blur echo passes during rapid zoom / 3D pans
+  if (offscreen && motionSpeed > 0.32 && blurRadiusFactor > 0.2) {
+    const blurMag = Math.min(18, motionSpeed * 5.5 * blurRadiusFactor);
+    const dx = -panVelX * 14;
+    const dy = -panVelY * 14;
+    for (let pass = 2; pass >= 1; pass--) {
+      const frac = pass * 0.45;
       ctx.save();
-      drawRoundedRectPath(ctx, mx, my, mw, mh, mask.cornerRadius);
-      ctx.clip();
-      ctx.filter = `blur(${Math.max(4, Math.round((mask.strength / 100) * 16 * blurRadiusFactor))}px)`;
-      if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
-        ctx.drawImage(videoElement, contentX, contentY, contentW, contentH);
+      ctx.globalAlpha = camera.openingOpacity * (0.14 / pass);
+      ctx.translate(dx * frac, dy * frac);
+      if (useTruePerspective) {
+        drawPerspectiveCard(
+          ctx,
+          offscreen,
+          cardX - blurMag * 0.25 * frac,
+          cardY,
+          cardW + blurMag * 0.5 * frac,
+          cardH,
+          yawRad,
+          pitchRad,
+          camera.screen3D.perspective
+        );
       } else {
-        drawDemoDesktopContent(ctx, contentX, contentY, contentW, contentH, sourceTime);
+        ctx.drawImage(offscreen, cardX, cardY, cardW, cardH);
       }
-      ctx.filter = 'none';
-      ctx.fillStyle = 'rgba(255,255,255,0.14)';
-      ctx.fillRect(mx, my, mw, mh);
-      ctx.restore();
-    } else {
-      // Spotlight darkens outside
-      ctx.save();
-      ctx.fillStyle = `rgba(10, 10, 12, ${((mask.strength / 100) * 0.58).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.rect(contentX, contentY, contentW, contentH);
-      ctx.rect(mx + mw, my, -mw, mh);
-      ctx.fill('evenodd');
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(mx, my, mw, mh);
       ctx.restore();
     }
   }
 
-  // Cursor & click ripple inside recorded screen coordinates
-  if (cursorState.visible) {
-    const px = contentX + cursorState.position.x * contentW;
-    const py = contentY + cursorState.position.y * contentH;
-    drawCursorAndRipple(
+  // Main sharp card pass
+  if (offscreen && useTruePerspective) {
+    drawPerspectiveCard(
       ctx,
-      px,
-      py,
-      appearance.cursorScale * (height / 720),
-      appearance.cursorStyle,
-      cursorState.clickRippleProgress,
-      appearance.clickFeedback
+      offscreen,
+      cardX,
+      cardY,
+      cardW,
+      cardH,
+      yawRad,
+      pitchRad,
+      camera.screen3D.perspective
     );
+  } else if (offscreen) {
+    ctx.drawImage(offscreen, cardX, cardY, cardW, cardH);
+  } else {
+    renderCardInterior(ctx, cardX, cardY);
   }
-
-  ctx.restore(); // end card clip
-
-  // Subtle card hairline border
-  drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, scaledRadius);
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
 
   ctx.restore(); // end camera transform
 
@@ -587,7 +716,7 @@ export function renderCompositeFrame(
     ctx.restore();
   }
 
-  // Bilingual subtitles (drawn crisp at bottom center, matching DogSC screenshot)
+  // Bilingual subtitles
   if (appearance.subtitleVisible) {
     const cue = project.subtitles.find(
       (s) => outputTime >= s.startTime && outputTime <= s.endTime

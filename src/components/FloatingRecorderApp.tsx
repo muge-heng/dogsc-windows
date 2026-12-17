@@ -11,6 +11,7 @@ import {
   startDraggingCurrentWindow,
   startNativeRecording,
   stopNativeRecording,
+  toggleMemoWindow,
   type AudioDeviceInfo,
   type CaptureSourceItem,
   type SelectedAreaPayload,
@@ -39,8 +40,11 @@ export const FloatingRecorderApp: React.FC = () => {
   const [recordSystemAudio, setRecordSystemAudio] = useState(true);
   const [recordMic, setRecordMic] = useState(false);
   const [recordWebcam, setRecordWebcam] = useState(false);
+  const [memoVisible, setMemoVisible] = useState(false);
 
-  const [status, setStatus] = useState<'idle' | 'recording' | 'saving'>('idle');
+  const [countdownSec, setCountdownSec] = useState<0 | 3 | 5>(0);
+  const [countdownRemaining, setCountdownRemaining] = useState(0);
+  const [status, setStatus] = useState<'idle' | 'countdown' | 'recording' | 'saving'>('idle');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -136,7 +140,8 @@ export const FloatingRecorderApp: React.FC = () => {
       return null;
     }
     const blob = await new Promise<Blob>((resolve) => {
-      rec.onstop = () => resolve(new Blob(camChunksRef.current, { type: rec.mimeType || 'video/webm' }));
+      rec.onstop = () =>
+        resolve(new Blob(camChunksRef.current, { type: rec.mimeType || 'video/webm' }));
       if (rec.state !== 'inactive') rec.stop();
       else resolve(new Blob(camChunksRef.current, { type: 'video/webm' }));
     });
@@ -144,7 +149,14 @@ export const FloatingRecorderApp: React.FC = () => {
     return blob.size > 0 ? blob : null;
   };
 
-  const handleStart = async () => {
+  const handleToggleMemo = async () => {
+    const visible = await toggleMemoWindow();
+    setMemoVisible(visible);
+  };
+
+  const countdownTimerRef = useRef<number | null>(null);
+
+  const launchRecordingNow = async () => {
     if (!activeSource) return;
     setErrorMsg(null);
     try {
@@ -164,6 +176,38 @@ export const FloatingRecorderApp: React.FC = () => {
       setErrorMsg(err instanceof Error ? err.message : '无法启动 WGC 原生录制');
       setStatus('idle');
     }
+  };
+
+  const handleStart = () => {
+    if (!activeSource) return;
+    if (countdownSec === 0) {
+      void launchRecordingNow();
+      return;
+    }
+    setErrorMsg(null);
+    setCountdownRemaining(countdownSec);
+    setStatus('countdown');
+    let left = countdownSec;
+    countdownTimerRef.current = window.setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        if (countdownTimerRef.current) {
+          window.clearInterval(countdownTimerRef.current);
+          countdownTimerRef.current = null;
+        }
+        void launchRecordingNow();
+      } else {
+        setCountdownRemaining(left);
+      }
+    }, 1000);
+  };
+
+  const cancelCountdown = () => {
+    if (countdownTimerRef.current) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    setStatus('idle');
   };
 
   const handleStop = async () => {
@@ -211,7 +255,17 @@ export const FloatingRecorderApp: React.FC = () => {
           <img src="/app-icon.png" alt="DogSC" style={{ width: 20, height: 20, borderRadius: 5 }} />
         </div>
 
-        {status === 'recording' ? (
+        {status === 'countdown' ? (
+          <>
+            <span className="rec-live-dot" />
+            <span className="tabular" style={{ fontWeight: 700, fontSize: 15, padding: '0 8px' }}>
+              {countdownRemaining}s 后开始录制...
+            </span>
+            <button className="chip-btn" onClick={cancelCountdown}>
+              取消
+            </button>
+          </>
+        ) : status === 'recording' ? (
           <>
             <span className="rec-live-dot" />
             <span className="tabular" style={{ fontWeight: 600, fontSize: 13, minWidth: 52 }}>
@@ -222,7 +276,15 @@ export const FloatingRecorderApp: React.FC = () => {
               {recordSystemAudio ? ' · 系统音' : ''}
               {recordMic ? ' · 麦克风' : ''}
               {recordWebcam ? ' · 摄像头' : ''}
+              {' · Ctrl+Alt+M 标记'}
             </span>
+            <button
+              className={`chip-btn ${memoVisible ? 'active' : ''}`}
+              onClick={() => void handleToggleMemo()}
+              title="呼出或隐藏防录屏悬浮提词器"
+            >
+              提词器
+            </button>
             <button className="rec-start-btn" onClick={() => void handleStop()}>
               停止并剪辑
             </button>
@@ -276,6 +338,22 @@ export const FloatingRecorderApp: React.FC = () => {
               title="同步录制真实摄像头画中画"
             >
               摄像头
+            </button>
+
+            <button
+              className={`chip-btn ${memoVisible ? 'active' : ''}`}
+              onClick={() => void handleToggleMemo()}
+              title="打开独立防录屏悬浮提词器"
+            >
+              提词器
+            </button>
+
+            <button
+              className={`chip-btn tabular ${countdownSec > 0 ? 'active' : ''}`}
+              onClick={() => setCountdownSec((c) => (c === 0 ? 3 : c === 3 ? 5 : 0))}
+              title="录制前倒计时 (0s / 3s / 5s)"
+            >
+              {countdownSec === 0 ? '即时' : `${countdownSec}s`}
             </button>
 
             <button

@@ -296,6 +296,54 @@ fn get_mcp_status(state: State<'_, AppState>) -> mcp_server::McpServerStatus {
     }
 }
 
+
+#[tauri::command]
+fn save_project_file(video_path: String, project_json: String) -> Result<String, String> {
+    capture::save_project_file(&video_path, &project_json)
+}
+
+#[tauri::command]
+fn load_project_file(video_path: String) -> Option<String> {
+    capture::load_project_file(&video_path)
+}
+
+#[tauri::command]
+fn load_recording_markers(video_path: String) -> Vec<pointer_hook::NativeRecordingMarker> {
+    capture::load_markers_for_video(&video_path)
+}
+
+#[tauri::command]
+fn extract_audio_waveform(app: AppHandle, video_path: String, buckets: usize) -> Vec<f32> {
+    capture::extract_audio_waveform(&app, &video_path, buckets)
+}
+
+#[tauri::command]
+fn detect_audio_silences(
+    app: AppHandle,
+    video_path: String,
+    noise_db: f64,
+    min_duration: f64,
+) -> Vec<capture::AudioSilenceRange> {
+    capture::detect_audio_silences(&app, &video_path, noise_db, min_duration)
+}
+
+#[tauri::command]
+fn toggle_memo_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(memo) = app.get_webview_window("memo") {
+        let visible = memo.is_visible().unwrap_or(false);
+        if visible {
+            let _ = memo.hide();
+            return Ok(false);
+        } else {
+            let _ = window_affinity::set_window_capture_exclusion(&memo, true);
+            let _ = memo.show();
+            let _ = memo.set_focus();
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let encoder = performance::probe_best_hardware_encoder();
@@ -307,9 +355,10 @@ pub fn run() {
             mcp_server: Mutex::new(None),
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
+            if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
-                if window.label() == "area-picker" {
+                if window.label() == "area-picker" || window.label() == "memo" {
+                    api.prevent_close();
                     let _ = window.hide();
                     return;
                 }
@@ -334,7 +383,7 @@ pub fn run() {
                     let size = monitor.size();
                     let pos = monitor.position();
                     let scale = monitor.scale_factor();
-                    let win_w = (840.0 * scale) as i32;
+                    let win_w = (900.0 * scale) as i32;
                     let win_h = (90.0 * scale) as i32;
                     let target_x = pos.x + (size.width as i32 - win_w) / 2;
                     let target_y = pos.y + size.height as i32 - win_h - (68.0 * scale) as i32;
@@ -343,6 +392,9 @@ pub fn run() {
             }
             if let Some(picker) = app.get_webview_window("area-picker") {
                 let _ = window_affinity::set_window_capture_exclusion(&picker, true);
+            }
+            if let Some(memo) = app.get_webview_window("memo") {
+                let _ = window_affinity::set_window_capture_exclusion(&memo, true);
             }
             Ok(())
         })
@@ -359,6 +411,12 @@ pub fn run() {
             extract_audio_for_asr,
             list_recent_recordings,
             load_recording_pointer_events,
+            load_recording_markers,
+            save_project_file,
+            load_project_file,
+            toggle_memo_window,
+            extract_audio_waveform,
+            detect_audio_silences,
             open_editor_window,
             show_recorder_island,
             apply_performance_policy,

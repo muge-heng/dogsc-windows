@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { planAutoZoomClips } from '../core/autoZoomPlanner';
 import { createDemoProject } from '../core/demoProject';
 import { applyPerformancePreset, patchPerformanceConfig } from '../core/performance';
+import { deserializeProjectFromDisk } from '../core/projectPersistence';
 import {
   getTotalOutputDuration,
   insertFreezeFrameAtOutputTime,
@@ -16,6 +17,8 @@ import type {
   PerformancePresetId,
   PointerEventRecord,
   ProjectState,
+  RecordingMarker,
+  RecordingSegment,
   SceneAppearance,
   ScreenMotionClip,
   SubtitleCue,
@@ -29,6 +32,14 @@ export interface SelectionState {
   kind: 'none' | 'segment' | 'zoom' | 'screen3d' | 'subtitle' | 'motion' | 'mask';
   id: string | null;
 }
+
+type CopiedClipPayload =
+  | { kind: 'segment'; data: RecordingSegment }
+  | { kind: 'zoom'; data: ZoomAnimationClip }
+  | { kind: 'screen3d'; data: ScreenMotionClip }
+  | { kind: 'subtitle'; data: SubtitleCue }
+  | { kind: 'motion'; data: HTMLMotionOverlay }
+  | { kind: 'mask'; data: BlurSpotlightMask };
 
 const PERF_STORAGE_KEY = 'dogsc_win_perf_v1';
 
@@ -114,8 +125,10 @@ export function useEditorStore() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [selection, setSelection] = useState<SelectionState>({ kind: 'none', id: null });
   const [copiedAppearance, setCopiedAppearance] = useState<SceneAppearance | null>(null);
+  const [copiedClip, setCopiedClip] = useState<CopiedClipPayload | null>(null);
 
-  const [performanceConfig, setPerformanceConfig] = useState<PerformanceConfig>(loadInitialPerformance);
+  const [performanceConfig, setPerformanceConfig] =
+    useState<PerformanceConfig>(loadInitialPerformance);
   const [notice, setNotice] = useState<string | null>(null);
 
   const flashNotice = useCallback((msg: string) => {
@@ -168,6 +181,159 @@ export function useEditorStore() {
     },
     [commitProject]
   );
+
+  const copyAppearance = useCallback(() => {
+    setCopiedAppearance({ ...project.appearance });
+    flashNotice('已复制当前画布外观样式');
+  }, [project.appearance, flashNotice]);
+
+  const pasteAppearance = useCallback(() => {
+    if (!copiedAppearance) {
+      flashNotice('剪贴板中暂无外观样式（先按 Ctrl+Shift+C 复制）');
+      return;
+    }
+    commitProject((prev) => ({
+      ...prev,
+      appearance: { ...copiedAppearance },
+    }));
+    flashNotice('已粘贴外观样式');
+  }, [copiedAppearance, commitProject, flashNotice]);
+
+  const copySelectedItem = useCallback(() => {
+    if (selection.kind === 'none' || !selection.id) {
+      flashNotice('请先选中一个片段、运镜、动效或字幕');
+      return;
+    }
+    const { kind, id } = selection;
+    if (kind === 'segment') {
+      const item = project.segments.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({ kind: 'segment', data: { ...item } });
+        flashNotice(`已复制主轨道片段「${item.label}」`);
+      }
+    } else if (kind === 'zoom') {
+      const item = project.zoomClips.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({ kind: 'zoom', data: { ...item, focus: { ...item.focus } } });
+        flashNotice('已复制缩放运镜段');
+      }
+    } else if (kind === 'screen3d') {
+      const item = project.screen3DClips.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({
+          kind: 'screen3d',
+          data: { ...item, target: { ...item.target, position: { ...item.target.position } } },
+        });
+        flashNotice('已复制 3D 运镜段');
+      }
+    } else if (kind === 'motion') {
+      const item = project.htmlMotions.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({ kind: 'motion', data: { ...item } });
+        flashNotice(`已复制动效「${item.name}」`);
+      }
+    } else if (kind === 'subtitle') {
+      const item = project.subtitles.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({ kind: 'subtitle', data: { ...item } });
+        flashNotice('已复制字幕条');
+      }
+    } else if (kind === 'mask') {
+      const item = project.masks.find((x) => x.id === id);
+      if (item) {
+        setCopiedClip({ kind: 'mask', data: { ...item } });
+        flashNotice('已复制遮罩区域');
+      }
+    }
+  }, [selection, project, flashNotice]);
+
+  const pasteCopiedItem = useCallback(() => {
+    if (!copiedClip) {
+      flashNotice('剪贴板为空，请先按 Ctrl+C 复制片段');
+      return;
+    }
+    const total = Math.max(1, getTotalOutputDuration(project.segments));
+
+    if (copiedClip.kind === 'segment') {
+      const clone: RecordingSegment = {
+        ...copiedClip.data,
+        id: nextUid('seg'),
+        label: `${copiedClip.data.label} 副本`,
+      };
+      commitProject((prev) => ({
+        ...prev,
+        segments: [...prev.segments, clone],
+      }));
+      setSelection({ kind: 'segment', id: clone.id });
+      flashNotice('已粘贴主轨道片段到末尾');
+    } else if (copiedClip.kind === 'zoom') {
+      const dur = Math.max(0.5, copiedClip.data.endTime - copiedClip.data.startTime);
+      const start = Number(Math.max(0, Math.min(total - 0.3, currentTime)).toFixed(2));
+      const clone: ZoomAnimationClip = {
+        ...copiedClip.data,
+        id: nextUid('zoom'),
+        startTime: start,
+        endTime: Number(Math.min(total, start + dur).toFixed(2)),
+        focus: { ...copiedClip.data.focus },
+      };
+      commitProject((prev) => ({ ...prev, zoomClips: [...prev.zoomClips, clone] }));
+      setSelection({ kind: 'zoom', id: clone.id });
+      flashNotice('已在播放头处粘贴缩放段');
+    } else if (copiedClip.kind === 'screen3d') {
+      const clone: ScreenMotionClip = {
+        ...copiedClip.data,
+        id: nextUid('3d'),
+        startTime: Number(Math.max(0, currentTime).toFixed(2)),
+        target: {
+          ...copiedClip.data.target,
+          position: { ...copiedClip.data.target.position },
+        },
+      };
+      commitProject((prev) => ({ ...prev, screen3DClips: [...prev.screen3DClips, clone] }));
+      setSelection({ kind: 'screen3d', id: clone.id });
+      flashNotice('已在播放头处粘贴 3D 运镜段');
+    } else if (copiedClip.kind === 'motion') {
+      const dur = Math.max(0.6, copiedClip.data.endTime - copiedClip.data.startTime);
+      const start = Number(Math.max(0, currentTime).toFixed(2));
+      const clone: HTMLMotionOverlay = {
+        ...copiedClip.data,
+        id: nextUid('motion'),
+        startTime: start,
+        endTime: Number(Math.min(total, start + dur).toFixed(2)),
+        x: Math.min(90, copiedClip.data.x + 3),
+        y: Math.min(90, copiedClip.data.y + 3),
+      };
+      commitProject((prev) => ({ ...prev, htmlMotions: [...prev.htmlMotions, clone] }));
+      setSelection({ kind: 'motion', id: clone.id });
+      flashNotice('已在播放头处粘贴 HTML 动效');
+    } else if (copiedClip.kind === 'subtitle') {
+      const dur = Math.max(0.5, copiedClip.data.endTime - copiedClip.data.startTime);
+      const start = Number(Math.max(0, currentTime).toFixed(2));
+      const clone: SubtitleCue = {
+        ...copiedClip.data,
+        id: nextUid('sub'),
+        startTime: start,
+        endTime: Number(Math.min(total, start + dur).toFixed(2)),
+      };
+      commitProject((prev) => ({ ...prev, subtitles: [...prev.subtitles, clone] }));
+      setSelection({ kind: 'subtitle', id: clone.id });
+      flashNotice('已在播放头处粘贴字幕条');
+    } else if (copiedClip.kind === 'mask') {
+      const dur = Math.max(0.5, copiedClip.data.endTime - copiedClip.data.startTime);
+      const start = Number(Math.max(0, currentTime).toFixed(2));
+      const clone: BlurSpotlightMask = {
+        ...copiedClip.data,
+        id: nextUid('mask'),
+        startTime: start,
+        endTime: Number(Math.min(total, start + dur).toFixed(2)),
+        x: Math.min(0.8, copiedClip.data.x + 0.04),
+        y: Math.min(0.8, copiedClip.data.y + 0.04),
+      };
+      commitProject((prev) => ({ ...prev, masks: [...prev.masks, clone] }));
+      setSelection({ kind: 'mask', id: clone.id });
+      flashNotice('已在播放头处粘贴遮罩区域');
+    }
+  }, [copiedClip, currentTime, project.segments, commitProject, flashNotice]);
 
   const updatePerformance = useCallback((patch: Partial<PerformanceConfig>) => {
     setPerformanceConfig((prev) => {
@@ -289,7 +455,7 @@ export function useEditorStore() {
     };
     commitProject((prev) => ({ ...prev, zoomClips: [...prev.zoomClips, clip] }));
     setSelection({ kind: 'zoom', id });
-    flashNotice('已添加手动缩放段');
+    flashNotice('已添加手动缩放段（按住 Alt 点击画布可设定焦点）');
   }, [commitProject, currentTime, project.segments, flashNotice]);
 
   const addScreen3DAtPlayhead = useCallback(() => {
@@ -336,7 +502,7 @@ export function useEditorStore() {
           rotation: 0,
           badgeText: '01',
           titleText: '原生 HTML 动效',
-          subtitleText: '直接在画布上点击文字即可修改。',
+          subtitleText: '拖拽卡片可移动位置，点击文字可直接修改。',
           textColor: '#1C1C1B',
           accentColor: '#C4633F',
           bgColor: '#FAFAF9',
@@ -429,9 +595,46 @@ export function useEditorStore() {
       };
       commitProject((prev) => ({ ...prev, masks: [...prev.masks, mask] }));
       setSelection({ kind: 'mask', id });
-      flashNotice(mode === 'blur' ? '已添加局部柔化遮罩' : '已添加聚光突出区域');
+      flashNotice(mode === 'blur' ? '已添加局部柔化遮罩（可在画布直接拖拽）' : '已添加聚光突出区域');
     },
     [commitProject, currentTime, project.segments, flashNotice]
+  );
+
+  const updateMask = useCallback(
+    (id: string, patch: Partial<BlurSpotlightMask>) => {
+      commitProject((prev) => ({
+        ...prev,
+        masks: prev.masks.map((m) => (m.id === id ? { ...m, ...patch } : m)),
+      }));
+    },
+    [commitProject]
+  );
+
+  const addMarkerAtPlayhead = useCallback(
+    (label?: string) => {
+      const t = Number(Math.max(0, currentTime).toFixed(2));
+      const mk: RecordingMarker = {
+        id: nextUid('mk'),
+        time: t,
+        label: label || `标记 ${project.markers.length + 1} (${t.toFixed(1)}s)`,
+      };
+      commitProject((prev) => ({
+        ...prev,
+        markers: [...prev.markers, mk].sort((a, b) => a.time - b.time),
+      }));
+      flashNotice(`已在 ${t.toFixed(1)}s 添加剪辑标记`);
+    },
+    [commitProject, currentTime, project.markers.length, flashNotice]
+  );
+
+  const deleteMarker = useCallback(
+    (id: string) => {
+      commitProject((prev) => ({
+        ...prev,
+        markers: prev.markers.filter((m) => m.id !== id),
+      }));
+    },
+    [commitProject]
   );
 
   const loadImportedMedia = useCallback(
@@ -442,7 +645,9 @@ export function useEditorStore() {
       pointerEvents: PointerEventRecord[] = [],
       videoPath: string | null = null,
       webcamUrl: string | null = null,
-      webcamPath: string | null = null
+      webcamPath: string | null = null,
+      markers: RecordingMarker[] = [],
+      savedProjectJson: string | null = null
     ) => {
       const safeDur = Math.max(0.5, duration);
       const segs = [
@@ -459,35 +664,53 @@ export function useEditorStore() {
         pointerEvents.length > 0
           ? planAutoZoomClips(segs, pointerEvents, { zoomScale: 1.55, easing: 'spring' })
           : [];
-      commitProject((prev) => ({
-        ...prev,
-        id: nextUid('proj'),
-        name,
-        sourceDuration: safeDur,
-        sourceVideoUrl: videoUrl,
-        sourceVideoPath: videoPath,
-        sourceWebcamUrl: webcamUrl,
-        sourceWebcamPath: webcamPath,
-        isDemoMode: false,
-        appearance: {
-          ...prev.appearance,
-          cameraEnabled: Boolean(webcamUrl),
-        },
-        segments: segs,
-        pointerEvents,
-        zoomClips: zooms,
-        screen3DClips: [],
-        masks: [],
-        markers: [],
-      }));
+
+      let restoredFromDisk = false;
+      commitProject((prev) => {
+        const freshBase: ProjectState = {
+          ...prev,
+          id: nextUid('proj'),
+          name,
+          sourceDuration: safeDur,
+          sourceVideoUrl: videoUrl,
+          sourceVideoPath: videoPath,
+          sourceWebcamUrl: webcamUrl,
+          sourceWebcamPath: webcamPath,
+          isDemoMode: false,
+          appearance: {
+            ...prev.appearance,
+            cameraEnabled: Boolean(webcamUrl),
+          },
+          segments: segs,
+          pointerEvents,
+          zoomClips: zooms,
+          screen3DClips: [],
+          subtitles: [],
+          htmlMotions: [],
+          masks: [],
+          markers,
+        };
+        if (savedProjectJson) {
+          const restored = deserializeProjectFromDisk(savedProjectJson, freshBase);
+          if (restored) {
+            restoredFromDisk = true;
+            return restored;
+          }
+        }
+        return freshBase;
+      });
       setCurrentTime(0);
       setIsPlaying(false);
       setSelection({ kind: 'none', id: null });
-      flashNotice(
-        zooms.length > 0
-          ? `已载入「${name}」，自动规划 ${zooms.length} 处运镜`
-          : `已载入素材「${name}」`
-      );
+      if (restoredFromDisk) {
+        flashNotice(`已从工程文件恢复「${name}」的上次剪辑进度`);
+      } else {
+        flashNotice(
+          zooms.length > 0
+            ? `已载入「${name}」，自动规划 ${zooms.length} 处运镜${markers.length > 0 ? ` · ${markers.length} 个录制标记` : ''}`
+            : `已载入素材「${name}」${markers.length > 0 ? ` · ${markers.length} 个录制标记` : ''}`
+        );
+      }
     },
     [commitProject, flashNotice]
   );
@@ -495,6 +718,16 @@ export function useEditorStore() {
   const replaceSubtitles = useCallback(
     (cues: SubtitleCue[]) => {
       commitProject((prev) => ({ ...prev, subtitles: cues }));
+    },
+    [commitProject]
+  );
+
+  const updateSubtitleCue = useCallback(
+    (id: string, patch: Partial<SubtitleCue>) => {
+      commitProject((prev) => ({
+        ...prev,
+        subtitles: prev.subtitles.map((s) => (s.id === id ? { ...s, ...patch } : s)),
+      }));
     },
     [commitProject]
   );
@@ -568,6 +801,10 @@ export function useEditorStore() {
     setSelection,
     copiedAppearance,
     setCopiedAppearance,
+    copyAppearance,
+    pasteAppearance,
+    copySelectedItem,
+    pasteCopiedItem,
     performanceConfig,
     updatePerformance,
     selectPerformancePreset,
@@ -586,8 +823,12 @@ export function useEditorStore() {
     addHtmlMotion,
     updateHtmlMotion,
     addMask,
+    updateMask,
+    addMarkerAtPlayhead,
+    deleteMarker,
     loadImportedMedia,
     replaceSubtitles,
+    updateSubtitleCue,
     updateZoomClip,
     updateScreen3DClip,
     deleteSelectedItem,

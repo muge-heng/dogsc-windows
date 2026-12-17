@@ -1,6 +1,7 @@
 import type {
   PerformanceConfig,
   PointerEventRecord,
+  RecordingMarker,
   RecordingSegment,
   SystemResourceStats,
 } from '../core/types';
@@ -60,6 +61,7 @@ export interface FinishedRecordingPayload {
   duration: number;
   hasAudio: boolean;
   pointerEvents: PointerEventRecord[];
+  markers?: RecordingMarker[];
 }
 
 export interface RecentRecordingItem {
@@ -82,6 +84,7 @@ export interface FramePipeExportConfig {
   priority: string;
   sourceAudioPath: string | null;
   segments: { sourceStart: number; sourceDuration: number; playbackRate: number }[];
+  audioVolume?: number;
 }
 
 export interface McpServerStatus {
@@ -146,6 +149,15 @@ export async function cancelAreaSelection(): Promise<void> {
   }
 }
 
+export async function toggleMemoWindow(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    return await tauriInvoke<boolean>('toggle_memo_window');
+  } catch {
+    return false;
+  }
+}
+
 export async function startNativeRecording(options: NativeRecordingOptions): Promise<boolean> {
   return tauriInvoke<boolean>('start_native_recording', { options });
 }
@@ -184,6 +196,43 @@ export async function loadRecordingPointerEvents(
     });
   } catch {
     return [];
+  }
+}
+
+export async function loadRecordingMarkers(videoPath: string): Promise<RecordingMarker[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<RecordingMarker[]>('load_recording_markers', {
+      videoPath,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveProjectFile(
+  videoPath: string,
+  projectJson: string
+): Promise<string | null> {
+  if (!isTauriEnvironment()) return null;
+  try {
+    return await tauriInvoke<string>('save_project_file', {
+      videoPath,
+      projectJson,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function loadProjectFile(videoPath: string): Promise<string | null> {
+  if (!isTauriEnvironment()) return null;
+  try {
+    return await tauriInvoke<string | null>('load_project_file', {
+      videoPath,
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -226,6 +275,12 @@ export async function closeCurrentWindow(): Promise<void> {
   if (!isTauriEnvironment()) return;
   const { getCurrentWindow } = await import('@tauri-apps/api/window');
   await getCurrentWindow().close();
+}
+
+export async function hideCurrentWindow(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().hide();
 }
 
 export async function startDraggingCurrentWindow(): Promise<void> {
@@ -296,7 +351,10 @@ export async function beginFramePipeExport(config: FramePipeExportConfig): Promi
 
 export async function pushExportFrame(rgbaBytes: Uint8ClampedArray): Promise<void> {
   const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('push_export_frame', new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, rgbaBytes.byteLength));
+  await invoke(
+    'push_export_frame',
+    new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, rgbaBytes.byteLength)
+  );
 }
 
 export async function finishFramePipeExport(): Promise<string> {
@@ -336,5 +394,43 @@ export async function getMcpStatus(): Promise<McpServerStatus> {
     return await tauriInvoke<McpServerStatus>('get_mcp_status');
   } catch {
     return { running: false, endpoint: 'http://127.0.0.1:41739/mcp' };
+  }
+}
+
+export interface AudioSilenceRange {
+  start: number;
+  end: number;
+  duration: number;
+}
+
+export async function extractAudioWaveform(
+  videoPath: string,
+  buckets = 120
+): Promise<number[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<number[]>('extract_audio_waveform', {
+      videoPath,
+      buckets,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function detectAudioSilences(
+  videoPath: string,
+  noiseDb = -32,
+  minDuration = 0.65
+): Promise<AudioSilenceRange[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<AudioSilenceRange[]>('detect_audio_silences', {
+      videoPath,
+      noiseDb,
+      minDuration,
+    });
+  } catch {
+    return [];
   }
 }

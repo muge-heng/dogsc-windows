@@ -18,6 +18,12 @@ import {
   computeEffectiveRenderParams,
   patchPerformanceConfig,
 } from '../performance';
+import {
+  clampAudioVolume,
+  deserializeProjectFromDisk,
+  serializeProjectForDisk,
+} from '../projectPersistence';
+import { removeSilencesFromSegments } from '../silenceCut';
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../srt';
 import {
   getTotalOutputDuration,
@@ -27,6 +33,7 @@ import {
   rippleDeleteSegment,
   snapTimeToTargets,
   splitSegmentAtOutputTime,
+  trimSegmentEdge,
 } from '../timelineMap';
 
 describe('RecorderCore ported math & assertions', () => {
@@ -56,7 +63,7 @@ describe('RecorderCore ported math & assertions', () => {
     expect(topRight.rotationY).toBeCloseTo(-8, 5);
   });
 
-  it('handles timeline split, ripple delete, speed retiming, and freeze frames', () => {
+  it('handles timeline split, ripple delete, edge trim, speed retiming, and freeze frames', () => {
     const segs = [
       {
         id: 's1',
@@ -71,6 +78,10 @@ describe('RecorderCore ported math & assertions', () => {
     const split = splitSegmentAtOutputTime(segs, 4, () => `n-${counter++}`);
     expect(split).toHaveLength(2);
     expect(getTotalOutputDuration(split)).toBeCloseTo(10, 5);
+
+    const trimmed = trimSegmentEdge(split, split[0].id, 'start', 1.0, 10);
+    expect(trimmed[0].sourceStart).toBeCloseTo(1.0, 5);
+    expect(trimmed[0].sourceDuration).toBeCloseTo(3.0, 5);
 
     const deleted = rippleDeleteSegment(split, split[0].id);
     expect(deleted).toHaveLength(1);
@@ -88,7 +99,6 @@ describe('RecorderCore ported math & assertions', () => {
     const project = createDemoProject();
     const mapped = mapPointerEventsBySegment(project.segments, project.pointerEvents);
     expect(mapped).toHaveLength(4);
-    // Stop click at 21.8s should be excluded so no zoom clip targets x=0.92, y=0.08
     const clips = planAutoZoomClips(project.segments, project.pointerEvents);
     expect(clips.length).toBeGreaterThanOrEqual(3);
     expect(clips.every((c) => c.focus.x < 0.85)).toBe(true);
@@ -138,5 +148,58 @@ describe('RecorderCore ported math & assertions', () => {
     const playing = computeEffectiveRenderParams(eco, true, true, 5000);
     expect(playing.shouldRender).toBe(true);
     expect(playing.targetFps).toBe(30);
+  });
+
+  it('serializes and deserializes .dogscproj.json without leaking transient URLs and clamps audio volume', () => {
+    const demo = createDemoProject();
+    demo.sourceVideoUrl = 'asset://localhost/test.mp4';
+    demo.appearance.audioVolume = 180;
+    demo.markers = [{ id: 'mk-1', time: 4.2, label: '重点演示' }];
+
+    const json = serializeProjectForDisk(demo);
+    expect(json).not.toContain('asset://localhost/test.mp4');
+
+    const freshBase = createDemoProject();
+    freshBase.name = '新打开的基础壳';
+    freshBase.markers = [];
+    freshBase.appearance.audioVolume = 100;
+
+    const restored = deserializeProjectFromDisk(json, freshBase);
+    expect(restored).not.toBeNull();
+    expect(restored!.name).toBe(demo.name);
+    expect(restored!.appearance.audioVolume).toBe(150);
+    expect(restored!.markers).toHaveLength(1);
+    expect(restored!.markers[0].time).toBeCloseTo(4.2, 4);
+
+    expect(clampAudioVolume(-20)).toBe(0);
+    expect(clampAudioVolume(999)).toBe(150);
+    expect(clampAudioVolume(Number.NaN)).toBe(100);
+    expect(deserializeProjectFromDisk('{"schemaVersion":99}', freshBase)).toBeNull();
+  });
+
+  it('cuts detected silent dead-air ranges while preserving breath padding and freeze frames', () => {
+    const segs = [
+      {
+        id: 's1',
+        sourceId: 'primary',
+        label: '第 1 段',
+        sourceStart: 0,
+        sourceDuration: 10,
+        playbackRate: 1,
+      },
+    ];
+    let n = 1;
+    const cut = removeSilencesFromSegments(
+      segs,
+      [{ start: 3.0, end: 5.0, duration: 2.0 }],
+      0.1,
+      () => `c-${n++}`
+    );
+    expect(cut).toHaveLength(2);
+    expect(cut[0].sourceStart).toBeCloseTo(0, 3);
+    expect(cut[0].sourceDuration).toBeCloseTo(3.1, 3);
+    expect(cut[1].sourceStart).toBeCloseTo(4.9, 3);
+    expect(cut[1].sourceDuration).toBeCloseTo(5.1, 3);
+    expect(getTotalOutputDuration(cut)).toBeCloseTo(8.2, 3);
   });
 });

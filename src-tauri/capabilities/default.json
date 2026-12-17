@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for DogSC floating recorder island, desktop area picker, and frameless editor windows",
-  "windows": ["recorder", "editor", "area-picker"],
+  "description": "Capabilities for DogSC recorder, editor, area-picker, and anti-capture memo/teleprompter windows",
+  "windows": ["recorder", "editor", "area-picker", "memo"],
   "permissions": [
     "core:default",
     "core:event:default",

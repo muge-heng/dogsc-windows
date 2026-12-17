@@ -32,6 +32,12 @@ pub struct FramePipeExportConfig {
     pub priority: String,
     pub source_audio_path: Option<String>,
     pub segments: Vec<ExportSegmentInput>,
+    #[serde(default = "default_volume")]
+    pub audio_volume: f64,
+}
+
+fn default_volume() -> f64 {
+    100.0
 }
 
 pub struct FramePipeExportJob {
@@ -182,11 +188,13 @@ pub fn begin_frame_pipe_export(
                     ));
                     inputs.push(format!("[a{}]", i));
                 }
+                let vol_gain = (cfg.audio_volume / 100.0).clamp(0.0, 2.0);
                 let fc = format!(
-                    "{};{}concat=n={}:v=0:a=1[outa]",
+                    "{};{}concat=n={}:v=0:a=1,volume={:.2}[outa]",
                     parts.join(";"),
                     inputs.join(""),
-                    cfg.segments.len()
+                    cfg.segments.len(),
+                    vol_gain
                 );
                 cmd.args([
                     "-filter_complex",

@@ -1,6 +1,6 @@
 [package]
 name = "dogsc-windows"
-version = "3.0.1"
+version = "3.1.0"
 description = "DogSC for Windows 11 — Native Windows.Graphics.Capture, WASAPI audio, WYSIWYG hardware export, real webcam PiP, Whisper ASR, and local MCP bridge"
 authors = ["DogSC Windows Port"]
 edition = "2021"

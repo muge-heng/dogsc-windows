@@ -3,6 +3,8 @@ import {
   convertLocalVideoSrc,
   isTauriEnvironment,
   listRecentRecordings,
+  loadProjectFile,
+  loadRecordingMarkers,
   loadRecordingPointerEvents,
   showRecorderIsland,
   type RecentRecordingItem,
@@ -38,6 +40,30 @@ function formatCreatedTime(unixSec: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+type StageDragState =
+  | {
+      kind: 'motion';
+      id: string;
+      startClientX: number;
+      startClientY: number;
+      origX: number;
+      origY: number;
+      stageW: number;
+      stageH: number;
+    }
+  | {
+      kind: 'mask-move' | 'mask-resize';
+      id: string;
+      startClientX: number;
+      startClientY: number;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+      stageW: number;
+      stageH: number;
+    };
+
 export const PreviewStage: React.FC<PreviewStageProps> = ({
   store,
   videoRef,
@@ -46,8 +72,11 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   onFpsSample,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastActivityRef = useRef<number>(performance.now());
+  const stageDragRef = useRef<StageDragState | null>(null);
+
   const [windowVisible, setWindowVisible] = useState(true);
   const [videoReadyTick, setVideoReadyTick] = useState(0);
   const [recentList, setRecentList] = useState<RecentRecordingItem[]>([]);
@@ -73,18 +102,42 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   }, [hasMedia, refreshRecentRecordings]);
 
   const handleOpenRecent = async (item: RecentRecordingItem) => {
-    const srcUrl = await convertLocalVideoSrc(item.videoPath);
-    const camUrl = item.webcamPath ? await convertLocalVideoSrc(item.webcamPath) : null;
-    const pointerEvents = await loadRecordingPointerEvents(item.videoPath);
+    const [srcUrl, camUrl, pointerEvents, markers, savedJson] = await Promise.all([
+      convertLocalVideoSrc(item.videoPath),
+      item.webcamPath ? convertLocalVideoSrc(item.webcamPath) : Promise.resolve(null),
+      loadRecordingPointerEvents(item.videoPath),
+      loadRecordingMarkers(item.videoPath),
+      loadProjectFile(item.videoPath),
+    ]);
     const probe = document.createElement('video');
     probe.preload = 'metadata';
     probe.src = srcUrl;
     probe.onloadedmetadata = () => {
       const dur = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : 10;
-      store.loadImportedMedia(item.name, srcUrl, dur, pointerEvents, item.videoPath, camUrl, item.webcamPath ?? null);
+      store.loadImportedMedia(
+        item.name,
+        srcUrl,
+        dur,
+        pointerEvents,
+        item.videoPath,
+        camUrl,
+        item.webcamPath ?? null,
+        markers,
+        savedJson
+      );
     };
     probe.onerror = () => {
-      store.loadImportedMedia(item.name, srcUrl, 10, pointerEvents, item.videoPath, camUrl, item.webcamPath ?? null);
+      store.loadImportedMedia(
+        item.name,
+        srcUrl,
+        10,
+        pointerEvents,
+        item.videoPath,
+        camUrl,
+        item.webcamPath ?? null,
+        markers,
+        savedJson
+      );
     };
   };
 
@@ -104,6 +157,90 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     };
     e.target.value = '';
   };
+
+  // Real preview audio playback synced with store.isPlaying and appearance.audioVolume
+  useEffect(() => {
+    const vid = videoRef.current;
+    const camVid = cameraVideoRef?.current ?? null;
+    if (!vid || store.project.isDemoMode) return;
+
+    const volRatio = Math.max(0, Math.min(1, store.project.appearance.audioVolume / 100));
+    vid.volume = volRatio;
+    vid.muted = !store.isPlaying || volRatio <= 0.001;
+
+    const hit = mapOutputTimeToSource(store.project.segments, store.currentTime);
+    const rate = hit && !hit.segment.isFreezeFrame ? hit.segment.playbackRate : 1;
+    vid.playbackRate = Math.max(0.25, Math.min(4, rate));
+
+    if (store.isPlaying && hit && !hit.segment.isFreezeFrame) {
+      if (vid.paused) {
+        vid.play().catch(() => {
+          // If WebView autoplay policy blocks unmuted playback, fall back muted
+          vid.muted = true;
+          vid.play().catch(() => {});
+        });
+      }
+      if (camVid && store.project.sourceWebcamUrl && camVid.paused) {
+        camVid.playbackRate = vid.playbackRate;
+        camVid.play().catch(() => {});
+      }
+    } else {
+      if (!vid.paused) vid.pause();
+      if (camVid && !camVid.paused) camVid.pause();
+    }
+  }, [
+    store.isPlaying,
+    store.project.appearance.audioVolume,
+    store.project.isDemoMode,
+    store.project.sourceWebcamUrl,
+    store.project.segments,
+    videoRef,
+    cameraVideoRef,
+  ]);
+
+  // Direct stage pointer drag for HTML Motions and Blur/Spotlight Masks
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const drag = stageDragRef.current;
+      if (!drag) return;
+      const dx = e.clientX - drag.startClientX;
+      const dy = e.clientY - drag.startClientY;
+
+      if (drag.kind === 'motion') {
+        const nx = Math.max(4, Math.min(96, drag.origX + (dx / drag.stageW) * 100));
+        const ny = Math.max(4, Math.min(96, drag.origY + (dy / drag.stageH) * 100));
+        store.updateHtmlMotion(drag.id, {
+          x: Number(nx.toFixed(1)),
+          y: Number(ny.toFixed(1)),
+        });
+      } else if (drag.kind === 'mask-move') {
+        const nx = Math.max(0, Math.min(1 - drag.origW, drag.origX + dx / drag.stageW));
+        const ny = Math.max(0, Math.min(1 - drag.origH, drag.origY + dy / drag.stageH));
+        store.updateMask(drag.id, {
+          x: Number(nx.toFixed(3)),
+          y: Number(ny.toFixed(3)),
+        });
+      } else if (drag.kind === 'mask-resize') {
+        const nw = Math.max(0.06, Math.min(1 - drag.origX, drag.origW + dx / drag.stageW));
+        const nh = Math.max(0.06, Math.min(1 - drag.origY, drag.origH + dy / drag.stageH));
+        store.updateMask(drag.id, {
+          width: Number(nw.toFixed(3)),
+          height: Number(nh.toFixed(3)),
+        });
+      }
+    };
+
+    const onUp = () => {
+      stageDragRef.current = null;
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [store]);
 
   // Track window visibility for smart idle GPU throttling
   useEffect(() => {
@@ -154,10 +291,19 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       const camVid = cameraVideoRef?.current ?? null;
       const hit = mapOutputTimeToSource(store.project.segments, outTime);
       if (hit && !store.project.isDemoMode) {
-        if (vid && store.project.sourceVideoUrl && Math.abs(vid.currentTime - hit.sourceTime) > 0.08) {
+        const driftThreshold = store.isPlaying ? 0.22 : 0.04;
+        if (
+          vid &&
+          store.project.sourceVideoUrl &&
+          Math.abs(vid.currentTime - hit.sourceTime) > driftThreshold
+        ) {
           vid.currentTime = hit.sourceTime;
         }
-        if (camVid && store.project.sourceWebcamUrl && Math.abs(camVid.currentTime - hit.sourceTime) > 0.08) {
+        if (
+          camVid &&
+          store.project.sourceWebcamUrl &&
+          Math.abs(camVid.currentTime - hit.sourceTime) > driftThreshold
+        ) {
           camVid.currentTime = hit.sourceTime;
         }
       }
@@ -237,6 +383,29 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     videoReadyTick,
   ]);
 
+  const handleStageClickForZoomFocus = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!e.altKey) return;
+    const box = stageBoxRef.current;
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    const fx = Number(Math.max(0.05, Math.min(0.95, (e.clientX - rect.left) / rect.width)).toFixed(3));
+    const fy = Number(Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / rect.height)).toFixed(3));
+
+    const targetZoom =
+      (store.selection.kind === 'zoom' &&
+        store.project.zoomClips.find((z) => z.id === store.selection.id)) ||
+      store.project.zoomClips.find(
+        (z) => store.currentTime >= z.startTime && store.currentTime <= z.endTime
+      );
+
+    if (targetZoom) {
+      store.updateZoomClip(targetZoom.id, { focus: { x: fx, y: fy }, origin: 'manual' });
+      store.flashNotice(`已更新缩放焦点 (${Math.round(fx * 100)}%, ${Math.round(fy * 100)}%)`);
+    } else {
+      store.flashNotice('当前时间点无缩放段，请先在时间轴选中或添加一个缩放段');
+    }
+  };
+
   if (!hasMedia) {
     return (
       <section className="center-stage">
@@ -247,7 +416,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
               <div>
                 <div className="empty-hub-title">DogSC 工作台</div>
                 <div className="empty-hub-subtitle">
-                  录制完成后自动带入时间轴与点击自动缩放轨迹，或直接打开本地素材
+                  录制完成后自动带入时间轴、点击缩放轨迹与标记点，或继续上次未完工程
                 </div>
               </div>
             </div>
@@ -329,6 +498,9 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
   const activeHtmlMotions = store.project.htmlMotions.filter(
     (m) => store.currentTime >= m.startTime && store.currentTime <= m.endTime
   );
+  const activeMasks = store.project.masks.filter(
+    (m) => store.currentTime >= m.startTime && store.currentTime <= m.endTime
+  );
 
   const aspectRatios: AspectRatioPreset[] = ['16:9', '9:16', '1:1', '4:3'];
   const frameAspectStyle: Record<AspectRatioPreset, string> = {
@@ -342,7 +514,10 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
     <section className="center-stage">
       <div className="stage-canvas-wrap">
         <div
+          ref={stageBoxRef}
           className="stage-frame-box"
+          onClick={handleStageClickForZoomFocus}
+          title="提示：按住 Alt 点击画布可直接设定缩放聚焦点"
           style={{
             aspectRatio: frameAspectStyle[store.project.appearance.aspectRatio],
             height: store.project.appearance.aspectRatio === '9:16' ? '100%' : 'auto',
@@ -352,7 +527,72 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         >
           <canvas ref={canvasRef} className="stage-canvas" />
 
-          {/* Native HTML Motion Overlay Layer (directly editable on canvas) */}
+          {/* Direct-manipulation Blur/Spotlight Mask Handles */}
+          {activeMasks.length > 0 && (
+            <div className="html-motion-layer">
+              {activeMasks.map((mask) => {
+                const selected =
+                  store.selection.kind === 'mask' && store.selection.id === mask.id;
+                return (
+                  <div
+                    key={mask.id}
+                    className={`stage-mask-box ${selected ? 'selected' : ''}`}
+                    style={{
+                      left: `${mask.x * 100}%`,
+                      top: `${mask.y * 100}%`,
+                      width: `${mask.width * 100}%`,
+                      height: `${mask.height * 100}%`,
+                    }}
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      const rect = stageBoxRef.current?.getBoundingClientRect();
+                      if (!rect) return;
+                      store.setSelection({ kind: 'mask', id: mask.id });
+                      stageDragRef.current = {
+                        kind: 'mask-move',
+                        id: mask.id,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        origX: mask.x,
+                        origY: mask.y,
+                        origW: mask.width,
+                        origH: mask.height,
+                        stageW: rect.width,
+                        stageH: rect.height,
+                      };
+                    }}
+                  >
+                    <span className="stage-mask-tag">
+                      {mask.mode === 'blur' ? '柔化' : '聚光'}
+                    </span>
+                    <div
+                      className="stage-mask-resize"
+                      onMouseDown={(e) => {
+                        e.stopPropagation();
+                        const rect = stageBoxRef.current?.getBoundingClientRect();
+                        if (!rect) return;
+                        store.setSelection({ kind: 'mask', id: mask.id });
+                        stageDragRef.current = {
+                          kind: 'mask-resize',
+                          id: mask.id,
+                          startClientX: e.clientX,
+                          startClientY: e.clientY,
+                          origX: mask.x,
+                          origY: mask.y,
+                          origW: mask.width,
+                          origH: mask.height,
+                          stageW: rect.width,
+                          stageH: rect.height,
+                        };
+                      }}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Native HTML Motion Overlay Layer (directly draggable & editable on canvas) */}
           <div className="html-motion-layer">
             {activeHtmlMotions.map((motion) => {
               const selected =
@@ -368,6 +608,24 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
                     opacity: motion.opacity / 100,
                     backgroundColor: motion.bgColor,
                     color: motion.textColor,
+                  }}
+                  onMouseDown={(e) => {
+                    const target = e.target as HTMLElement;
+                    if (target.isContentEditable) return;
+                    e.stopPropagation();
+                    const rect = stageBoxRef.current?.getBoundingClientRect();
+                    if (!rect) return;
+                    store.setSelection({ kind: 'motion', id: motion.id });
+                    stageDragRef.current = {
+                      kind: 'motion',
+                      id: motion.id,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origX: motion.x,
+                      origY: motion.y,
+                      stageW: rect.width,
+                      stageH: rect.height,
+                    };
                   }}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -435,7 +693,6 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         <video
           ref={videoRef}
           src={store.project.sourceVideoUrl}
-          muted
           playsInline
           preload="auto"
           onLoadedData={() => setVideoReadyTick((n) => n + 1)}

@@ -1,4 +1,5 @@
 import React from 'react';
+import { BUILTIN_SCENE_PRESETS } from '../core/silenceCut';
 import type {
   BackgroundStyleKind,
   OpeningTransitionKind,
@@ -338,8 +339,85 @@ export const RightInspector: React.FC<RightInspectorProps> = ({ store }) => {
                 </button>
               ))}
             </div>
+            <div className="section-label" style={{ marginTop: 8 }}>
+              <span>片段画面裁剪</span>
+              {selectedSeg.crop && (
+                <button
+                  className="icon-btn"
+                  onClick={() =>
+                    store.commitProject((prev) => ({
+                      ...prev,
+                      segments: prev.segments.map((s) =>
+                        s.id === selectedSeg.id ? { ...s, crop: undefined } : s
+                      ),
+                    }))
+                  }
+                >
+                  重置
+                </button>
+              )}
+            </div>
+            {(['x', 'y', 'width', 'height'] as const).map((field) => {
+              const cur = selectedSeg.crop ?? { x: 0, y: 0, width: 1, height: 1 };
+              const labels = { x: '左偏移', y: '上偏移', width: '宽度', height: '高度' };
+              const minV = field === 'width' || field === 'height' ? 20 : 0;
+              const maxV = field === 'width' || field === 'height' ? 100 : 80;
+              return (
+                <div key={field} className="control-row">
+                  <span className="control-label">{labels[field]}</span>
+                  <input
+                    type="range"
+                    className="range-slider"
+                    min={minV}
+                    max={maxV}
+                    value={Math.round(cur[field] * 100)}
+                    onChange={(e) => {
+                      const val = Number(e.target.value) / 100;
+                      const nextCrop = { ...cur, [field]: val };
+                      nextCrop.width = Math.min(nextCrop.width, 1 - nextCrop.x);
+                      nextCrop.height = Math.min(nextCrop.height, 1 - nextCrop.y);
+                      store.commitProject((prev) => ({
+                        ...prev,
+                        segments: prev.segments.map((s) =>
+                          s.id === selectedSeg.id ? { ...s, crop: nextCrop } : s
+                        ),
+                      }));
+                    }}
+                  />
+                  <span className="control-value tabular">{Math.round(cur[field] * 100)}%</span>
+                </div>
+              );
+            })}
           </div>
         )}
+
+        <div className="inspector-section">
+          <div className="section-label">
+            <span>场景预设</span>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button className="icon-btn" onClick={store.copyAppearance} title="Ctrl+Shift+C">
+                复制
+              </button>
+              <button className="icon-btn" onClick={store.pasteAppearance} title="Ctrl+Shift+V">
+                粘贴
+              </button>
+            </div>
+          </div>
+          <div className="chip-row">
+            {BUILTIN_SCENE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                className="chip-btn"
+                onClick={() => {
+                  store.updateAppearance(preset.patch);
+                  store.flashNotice(`已应用预设「${preset.name}」`);
+                }}
+              >
+                {preset.name}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="inspector-section">
           <div className="section-label">背景</div>

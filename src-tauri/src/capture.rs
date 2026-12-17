@@ -1,5 +1,5 @@
 use crate::audio_capture::AudioCaptureHandle;
-use crate::pointer_hook::{GlobalPointerRecorder, NativePointerEvent};
+use crate::pointer_hook::{GlobalPointerRecorder, NativePointerEvent, NativeRecordingMarker};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -54,6 +54,7 @@ pub struct FinishedRecordingPayload {
     pub duration: f64,
     pub has_audio: bool,
     pub pointer_events: Vec<NativePointerEvent>,
+    pub markers: Vec<NativeRecordingMarker>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,7 +584,7 @@ pub fn stop_native_capture(
     mut session: ActiveRecordingSession,
 ) -> Result<FinishedRecordingPayload, String> {
     let duration = session.started_at.elapsed().as_secs_f64().max(0.5);
-    let pointer_events = session.pointer_recorder.stop();
+    let (pointer_events, markers) = session.pointer_recorder.stop();
 
     // Stop WGC capture thread and CFR pacer thread (drops FFmpeg stdin cleanly)
     #[cfg(target_os = "windows")]
@@ -680,10 +681,14 @@ pub fn stop_native_capture(
         let _ = fs::rename(&session.raw_video_path, &session.final_output_path);
     }
 
-    // Persist pointer_events.json next to the final MP4
+    // Persist pointer.json and markers.json next to the final MP4
     let json_path = session.final_output_path.with_extension("pointer.json");
     if let Ok(json_str) = serde_json::to_string(&pointer_events) {
         let _ = fs::write(&json_path, json_str);
+    }
+    let mk_path = session.final_output_path.with_extension("markers.json");
+    if let Ok(mk_str) = serde_json::to_string(&markers) {
+        let _ = fs::write(&mk_path, mk_str);
     }
 
     let webcam_candidate = session.final_output_path.with_extension("cam.webm");
@@ -700,6 +705,7 @@ pub fn stop_native_capture(
         duration: (duration * 100.0).round() / 100.0,
         has_audio,
         pointer_events,
+        markers,
     })
 }
 
@@ -812,4 +818,168 @@ pub fn load_pointer_events_for_video(video_path: &str) -> Vec<NativePointerEvent
         }
     }
     Vec::new()
+}
+
+pub fn save_project_file(video_path: &str, project_json: &str) -> Result<String, String> {
+    let proj_path = Path::new(video_path).with_extension("dogscproj.json");
+    fs::write(&proj_path, project_json)
+        .map_err(|e| format!("保存工程文件失败: {}", e))?;
+    Ok(proj_path.to_string_lossy().to_string())
+}
+
+pub fn load_project_file(video_path: &str) -> Option<String> {
+    let proj_path = Path::new(video_path).with_extension("dogscproj.json");
+    fs::read_to_string(proj_path).ok()
+}
+
+pub fn load_markers_for_video(video_path: &str) -> Vec<NativeRecordingMarker> {
+    let mk_path = Path::new(video_path).with_extension("markers.json");
+    if let Ok(raw) = fs::read_to_string(mk_path) {
+        if let Ok(mks) = serde_json::from_str::<Vec<NativeRecordingMarker>>(&raw) {
+            return mks;
+        }
+    }
+    Vec::new()
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSilenceRange {
+    pub start: f64,
+    pub end: f64,
+    pub duration: f64,
+}
+
+/// Extract normalized real audio waveform peaks (0.05..1.0) using bundled FFmpeg PCM output
+pub fn extract_audio_waveform(app: &AppHandle, video_path: &str, buckets: usize) -> Vec<f32> {
+    let target_buckets = buckets.clamp(16, 400);
+    let ffmpeg = resolve_ffmpeg_binary(app);
+    if !Path::new(video_path).exists() {
+        return Vec::new();
+    }
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+
+    let output = match cmd
+        .args([
+            "-hide_banner",
+            "-i",
+            video_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "2000",
+            "-f",
+            "s16le",
+            "-",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() && o.stdout.len() >= 4 => o.stdout,
+        _ => return Vec::new(),
+    };
+
+    let sample_count = output.len() / 2;
+    if sample_count == 0 {
+        return Vec::new();
+    }
+
+    let mut peaks = vec![0.0f32; target_buckets];
+    let samples_per_bucket = (sample_count as f64 / target_buckets as f64).max(1.0);
+    let mut global_max = 0.001f32;
+
+    for b in 0..target_buckets {
+        let start_idx = ((b as f64) * samples_per_bucket) as usize;
+        let end_idx = ((((b + 1) as f64) * samples_per_bucket) as usize).min(sample_count);
+        let mut max_abs = 0.0f32;
+        for i in start_idx..end_idx {
+            let lo = output[i * 2];
+            let hi = output[i * 2 + 1];
+            let sample = i16::from_le_bytes([lo, hi]);
+            let norm = (sample as f32 / 32768.0).abs();
+            if norm > max_abs {
+                max_abs = norm;
+            }
+        }
+        peaks[b] = max_abs;
+        if max_abs > global_max {
+            global_max = max_abs;
+        }
+    }
+
+    for p in &mut peaks {
+        *p = ((*p / global_max).clamp(0.05, 1.0) * 1000.0).round() / 1000.0;
+    }
+    peaks
+}
+
+/// Detect real silent/dead-air segments using FFmpeg silencedetect filter
+pub fn detect_audio_silences(
+    app: &AppHandle,
+    video_path: &str,
+    noise_db: f64,
+    min_duration: f64,
+) -> Vec<AudioSilenceRange> {
+    let ffmpeg = resolve_ffmpeg_binary(app);
+    if !Path::new(video_path).exists() {
+        return Vec::new();
+    }
+    let safe_db = noise_db.clamp(-60.0, -15.0);
+    let safe_dur = min_duration.clamp(0.2, 5.0);
+    let af = format!("silencedetect=noise={:.1}dB:d={:.2}", safe_db, safe_dur);
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+
+    let output = match cmd
+        .args(["-hide_banner", "-i", video_path, "-af", &af, "-f", "null", "-"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut ranges = Vec::new();
+    let mut pending_start: Option<f64> = None;
+
+    for line in stderr.lines() {
+        if let Some(pos) = line.find("silence_start:") {
+            let val = line[pos + "silence_start:".len()..].trim();
+            if let Some(tok) = val.split_whitespace().next() {
+                if let Ok(s) = tok.parse::<f64>() {
+                    pending_start = Some(s.max(0.0));
+                }
+            }
+        } else if let Some(pos) = line.find("silence_end:") {
+            let rest = &line[pos + "silence_end:".len()..];
+            let end_val = rest
+                .trim()
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<f64>().ok());
+            if let (Some(start), Some(end)) = (pending_start.take(), end_val) {
+                let dur = (end - start).max(0.0);
+                if dur >= safe_dur * 0.9 {
+                    ranges.push(AudioSilenceRange {
+                        start: (start * 100.0).round() / 100.0,
+                        end: (end * 100.0).round() / 100.0,
+                        duration: (dur * 100.0).round() / 100.0,
+                    });
+                }
+            }
+        }
+    }
+    ranges
 }

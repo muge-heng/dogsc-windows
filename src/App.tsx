@@ -3,7 +3,10 @@ import {
   applyNativePerformancePolicy,
   convertLocalVideoSrc,
   isTauriEnvironment,
+  loadProjectFile,
+  loadRecordingMarkers,
   pollSystemResources,
+  saveProjectFile,
   type FinishedRecordingPayload,
 } from './bridge/nativeBridge';
 import { ExportModal } from './components/ExportModal';
@@ -11,8 +14,11 @@ import { LeftSidebar } from './components/LeftSidebar';
 import { PerformanceModal } from './components/PerformanceModal';
 import { PreviewStage } from './components/PreviewStage';
 import { RightInspector } from './components/RightInspector';
+import { ShortcutModal } from './components/ShortcutModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
+import { serializeProjectForDisk } from './core/projectPersistence';
+import { getTotalOutputDuration } from './core/timelineMap';
 import type {
   AspectRatioPreset,
   BackgroundStyleKind,
@@ -33,6 +39,7 @@ export const App: React.FC = () => {
 
   const [showPerformance, setShowPerformance] = useState(false);
   const [showExport, setShowExport] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
 
   const [previewFps, setPreviewFps] = useState(30);
   const [isThrottled, setIsThrottled] = useState(false);
@@ -61,6 +68,19 @@ export const App: React.FC = () => {
     void applyNativePerformancePolicy(store.performanceConfig);
   }, [store.performanceConfig]);
 
+  // Debounced auto-save to sidecar .dogscproj.json whenever a real recorded project changes
+  useEffect(() => {
+    const videoPath = store.project.sourceVideoPath;
+    if (!isTauriEnvironment() || !videoPath || store.project.segments.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      const json = serializeProjectForDisk(store.project);
+      void saveProjectFile(videoPath, json);
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [store.project]);
+
   // Listen for finished native recordings emitted from FloatingRecorderApp
   useEffect(() => {
     if (!isTauriEnvironment()) return;
@@ -71,10 +91,14 @@ export const App: React.FC = () => {
         listen<FinishedRecordingPayload>('load-recording', async (event) => {
           const payload = event.payload;
           if (!payload || !payload.videoPath) return;
-          const videoUrl = await convertLocalVideoSrc(payload.videoPath);
-          const webcamUrl = payload.webcamPath
-            ? await convertLocalVideoSrc(payload.webcamPath)
-            : null;
+          const [videoUrl, webcamUrl, diskMarkers, savedJson] = await Promise.all([
+            convertLocalVideoSrc(payload.videoPath),
+            payload.webcamPath ? convertLocalVideoSrc(payload.webcamPath) : Promise.resolve(null),
+            payload.markers && payload.markers.length > 0
+              ? Promise.resolve(payload.markers)
+              : loadRecordingMarkers(payload.videoPath),
+            loadProjectFile(payload.videoPath),
+          ]);
           const probe = document.createElement('video');
           probe.preload = 'metadata';
           probe.src = videoUrl;
@@ -90,7 +114,9 @@ export const App: React.FC = () => {
               payload.pointerEvents ?? [],
               payload.videoPath,
               webcamUrl,
-              payload.webcamPath ?? null
+              payload.webcamPath ?? null,
+              diskMarkers,
+              savedJson
             );
           };
           probe.onerror = () => {
@@ -101,7 +127,9 @@ export const App: React.FC = () => {
               payload.pointerEvents ?? [],
               payload.videoPath,
               webcamUrl,
-              payload.webcamPath ?? null
+              payload.webcamPath ?? null,
+              diskMarkers,
+              savedJson
             );
           };
         })
@@ -197,6 +225,13 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts matching DogSC ergonomic workflow
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showShortcuts) setShowShortcuts(false);
+        else if (showPerformance) setShowPerformance(false);
+        else if (showExport) setShowExport(false);
+        return;
+      }
+
       const tag = (e.target as HTMLElement | null)?.tagName;
       const isEditing =
         tag === 'INPUT' ||
@@ -204,35 +239,68 @@ export const App: React.FC = () => {
         (e.target as HTMLElement | null)?.isContentEditable;
       if (isEditing) return;
 
-      if (e.code === 'Space') {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === '/') {
+        e.preventDefault();
+        setShowShortcuts((s) => !s);
+      } else if (mod && e.altKey && key === 'm') {
+        e.preventDefault();
+        if (store.project.segments.length > 0) {
+          store.addMarkerAtPlayhead();
+        }
+      } else if (mod && e.shiftKey && key === 'c') {
+        e.preventDefault();
+        store.copyAppearance();
+      } else if (mod && e.shiftKey && key === 'v') {
+        e.preventDefault();
+        store.pasteAppearance();
+      } else if (mod && key === 'c') {
+        e.preventDefault();
+        store.copySelectedItem();
+      } else if (mod && key === 'v') {
+        e.preventDefault();
+        store.pasteCopiedItem();
+      } else if (e.code === 'Space') {
         e.preventDefault();
         if (store.project.segments.length > 0) {
           store.setIsPlaying((p) => !p);
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      } else if (mod && key === 'z') {
         e.preventDefault();
         if (e.shiftKey) store.redo();
         else store.undo();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      } else if (mod && key === 'b') {
         e.preventDefault();
         store.splitAtPlayhead();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      } else if (mod && key === 'k') {
         e.preventDefault();
         store.setLeftTab('ai');
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        if (store.project.segments.length > 0) {
+          e.preventDefault();
+          const step = e.shiftKey ? 0.1 : 1.0;
+          const total = getTotalOutputDuration(store.project.segments);
+          const dir = e.key === 'ArrowRight' ? 1 : -1;
+          store.setCurrentTime((t) =>
+            Number(Math.max(0, Math.min(total, t + dir * step)).toFixed(2))
+          );
+        }
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         if (store.selection.kind !== 'none') {
           e.preventDefault();
           store.deleteSelectedItem();
         }
-      } else if (e.key.toLowerCase() === 'v') {
+      } else if (!mod && key === 'v') {
         store.setTimelineTool('select');
-      } else if (e.key.toLowerCase() === 'c') {
+      } else if (!mod && key === 'c') {
         store.setTimelineTool('cut');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [store]);
+  }, [store, showShortcuts, showPerformance, showExport]);
 
   return (
     <div className="app-shell">
@@ -240,6 +308,7 @@ export const App: React.FC = () => {
         store={store}
         onOpenPerformance={() => setShowPerformance(true)}
         onOpenExport={() => setShowExport(true)}
+        onOpenShortcuts={() => setShowShortcuts(true)}
       />
 
       <main className="workspace-body">
@@ -272,6 +341,8 @@ export const App: React.FC = () => {
           onClose={() => setShowExport(false)}
         />
       )}
+
+      {showShortcuts && <ShortcutModal onClose={() => setShowShortcuts(false)} />}
 
       {store.notice && <div className="toast-notice">{store.notice}</div>}
     </div>

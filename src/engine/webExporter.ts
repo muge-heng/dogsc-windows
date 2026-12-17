@@ -5,6 +5,7 @@ import {
   isTauriEnvironment,
   pushExportFrame,
 } from '../bridge/nativeBridge';
+import { clampAudioVolume } from '../core/projectPersistence';
 import { getTotalOutputDuration, mapOutputTimeToSource } from '../core/timelineMap';
 import type { ExportRequest, PerformanceConfig, ProjectState } from '../core/types';
 import { getAspectDimensions, renderCompositeFrame } from './compositor';
@@ -79,6 +80,7 @@ export async function exportProject(
       threads: perf.exportThreads,
       priority: perf.exportPriority,
       sourceAudioPath: project.sourceVideoPath,
+      audioVolume: clampAudioVolume(project.appearance.audioVolume),
       segments: project.segments.map((s) => ({
         sourceStart: s.sourceStart,
         sourceDuration: s.sourceDuration,
