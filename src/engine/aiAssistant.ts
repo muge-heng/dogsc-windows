@@ -3,16 +3,11 @@ import { parseSrtToSubtitles } from '../core/srt';
 import { getTotalOutputDuration } from '../core/timelineMap';
 import type { ProjectState, SubtitleCue } from '../core/types';
 
-export const DEFAULT_MAX_AGENT_ROUNDS = 800;
-export const MAX_AGENT_ROUNDS_CAP = 800;
-
 export interface AiProviderConfig {
   baseUrl: string;
   apiKey: string;
   chatModel: string;
   whisperModel: string;
-  /** Maximum autonomous tool-calling rounds per user turn (default: 800) */
-  maxRounds?: number;
 }
 
 export interface AiStepLog {
@@ -51,7 +46,6 @@ export function loadAiProviderConfig(): AiProviderConfig {
         apiKey: '',
         chatModel: 'gpt-4o-mini',
         whisperModel: 'whisper-1',
-        maxRounds: DEFAULT_MAX_AGENT_ROUNDS,
         ...JSON.parse(raw),
       };
     }
@@ -63,7 +57,6 @@ export function loadAiProviderConfig(): AiProviderConfig {
     apiKey: '',
     chatModel: 'gpt-4o-mini',
     whisperModel: 'whisper-1',
-    maxRounds: DEFAULT_MAX_AGENT_ROUNDS,
   };
 }
 
@@ -530,29 +523,6 @@ interface OpenAIChatMessage {
   }>;
 }
 
-/**
- * Compact older verbose tool outputs during long multi-round agent sessions
- * (up to 800 rounds) while preserving the system prompt, user intent, and the
- * most recent 32 messages verbatim so the API context never overflows.
- */
-export function compactMessagesForLongRun<T extends { role: string; content: string | null }>(
-  messages: T[],
-  keepTail = 32
-): T[] {
-  if (messages.length <= keepTail + 4) return messages;
-  const cutoff = messages.length - keepTail;
-  return messages.map((msg, idx) => {
-    if (idx === 0 || idx >= cutoff) return msg;
-    if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 320) {
-      return {
-        ...msg,
-        content: `${msg.content.slice(0, 260)}...(compacted earlier tool output)`,
-      };
-    }
-    return msg;
-  });
-}
-
 export async function runRealAiEdit(
   config: AiProviderConfig,
   userPrompt: string,
@@ -563,7 +533,7 @@ export async function runRealAiEdit(
   onStep?: (step: AiStepLog) => void,
   options?: {
     signal?: AbortSignal;
-    onRoundChange?: (round: number, maxRounds: number) => void;
+    onRoundChange?: (round: number) => void;
   }
 ): Promise<{ reply: string; steps: AiStepLog[]; aborted?: boolean; roundsUsed: number }> {
   const endpoint = `${config.baseUrl.replace(/\/+$/, '')}/chat/completions`;
@@ -576,9 +546,10 @@ export async function runRealAiEdit(
     `[当前工程快照] 名称="${initialProject.name}" | 总时长=${totalDur.toFixed(2)}s | 播放头=${currentTime.toFixed(2)}s | 主轨片段=${initialProject.segments.length} | 缩放段=${initialProject.zoomClips.length} | 3D运镜=${initialProject.screen3DClips.length} | 遮罩=${initialProject.masks.length} | 动效=${initialProject.htmlMotions.length} | 字幕=${initialProject.subtitles.length} | 鼠标事件=${initialProject.pointerEvents.length} | 画布=${initialProject.appearance.aspectRatio}`,
   ].join('\n');
 
-  let messages: OpenAIChatMessage[] = [
+  // Preserve full conversation history with zero truncation or sliding window limits
+  const messages: OpenAIChatMessage[] = [
     { role: 'system', content: contextHeader },
-    ...history.slice(-24).map((h) => ({ role: h.role, content: h.content })),
+    ...history.map((h) => ({ role: h.role, content: h.content })),
     { role: 'user', content: userPrompt },
   ];
 
@@ -590,27 +561,18 @@ export async function runRealAiEdit(
   }
 
   const allSteps: AiStepLog[] = [];
-  const rawMax = Number(config.maxRounds);
-  const maxRounds =
-    Number.isFinite(rawMax) && rawMax >= 1
-      ? Math.min(MAX_AGENT_ROUNDS_CAP, Math.floor(rawMax))
-      : DEFAULT_MAX_AGENT_ROUNDS;
   let finalReply = '';
   let aborted = false;
   let roundsUsed = 0;
 
-  for (let round = 0; round < maxRounds; round++) {
+  // Unbounded agent loop: continues until the model finishes without tool calls or user aborts
+  while (true) {
     if (options?.signal?.aborted) {
       aborted = true;
       break;
     }
-    roundsUsed = round + 1;
-    options?.onRoundChange?.(roundsUsed, maxRounds);
-
-    // Compact older tool payloads on long sessions so 50-800 round runs stay within context limits
-    if (messages.length > 48) {
-      messages = compactMessagesForLongRun(messages, 32);
-    }
+    roundsUsed += 1;
+    options?.onRoundChange?.(roundsUsed);
 
     let resp: Response;
     try {
@@ -671,7 +633,7 @@ export async function runRealAiEdit(
         break;
       }
       const fnName = tc?.function?.name;
-      const tcId = tc?.id || `tc-${round}-${allSteps.length}`;
+      const tcId = tc?.id || `tc-${roundsUsed}-${allSteps.length}`;
       if (!fnName) continue;
       let parsedArgs: Record<string, unknown> = {};
       try {
@@ -699,11 +661,10 @@ export async function runRealAiEdit(
         onStep?.(failStep);
       }
 
-      const serialized = JSON.stringify(toolOutput);
       messages.push({
         role: 'tool',
         tool_call_id: tcId,
-        content: serialized.length > 14000 ? `${serialized.slice(0, 14000)}...(truncated)` : serialized,
+        content: JSON.stringify(toolOutput),
       });
     }
 
@@ -716,12 +677,6 @@ export async function runRealAiEdit(
       writeCount > 0
         ? `已手动停止（第 ${roundsUsed} 轮，已写入 ${writeCount} 项操作，可按 Ctrl+Z 撤销）。`
         : `已手动停止（第 ${roundsUsed} 轮）。`;
-  } else if (!finalReply) {
-    const writeCount = allSteps.filter((s) => !s.readOnly).length;
-    finalReply =
-      writeCount > 0
-        ? `已达到本轮上限（${maxRounds} 轮），共完成 ${writeCount} 项剪辑操作（${allSteps.length} 步），随时可按 Ctrl+Z 撤销。`
-        : `已达到本轮上限（${maxRounds} 轮），已完成工程检查。`;
   }
 
   return { reply: finalReply, steps: allSteps, aborted, roundsUsed };

@@ -17,7 +17,6 @@ import {
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../core/srt';
 import type { HTMLMotionOverlay } from '../core/types';
 import {
-  DEFAULT_MAX_AGENT_ROUNDS,
   getSpecialistGuide,
   loadAiProviderConfig,
   runRealAiEdit,
@@ -1084,24 +1083,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                     value={aiConfig.whisperModel}
                     onChange={(e) => updateAiConfig({ whisperModel: e.target.value })}
                   />
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}>
-                      最大循环轮次
-                    </span>
-                    <input
-                      className="text-field tabular"
-                      type="number"
-                      min={1}
-                      max={800}
-                      value={aiConfig.maxRounds ?? DEFAULT_MAX_AGENT_ROUNDS}
-                      onChange={(e) => {
-                        const n = Number(e.target.value);
-                        if (Number.isFinite(n)) {
-                          updateAiConfig({ maxRounds: Math.min(800, Math.max(1, Math.floor(n))) });
-                        }
-                      }}
-                    />
-                  </div>
+
                 </>
               )}
             </div>
@@ -1209,7 +1191,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                         }}
                       >
                         <span className="tabular">
-                          多轮执行中 · 第 {aiRound}/{aiConfig.maxRounds ?? DEFAULT_MAX_AGENT_ROUNDS} 轮 · {aiElapsedSec}s
+                          多轮执行中 · 第 {aiRound} 轮 · {aiElapsedSec}s
                         </span>
                         <button
                           type="button"
