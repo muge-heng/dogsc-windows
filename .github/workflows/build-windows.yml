@@ -29,9 +29,24 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "src-tauri/bin" | Out-Null
-          $zipPath = "$env:RUNNER_TEMP\ffmpeg-essentials.zip"
+          $zipPath = "$env:RUNNER_TEMP\ffmpeg-win64.zip"
           $extractDir = "$env:RUNNER_TEMP\ffmpeg-extracted"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath -UseBasicParsing
+          $urls = @(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          )
+          $downloaded = $false
+          foreach ($u in $urls) {
+            Write-Host "Downloading FFmpeg from $u ..."
+            & curl.exe -fL --retry 3 --retry-delay 5 -o $zipPath $u
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $zipPath) -and (Get-Item $zipPath).Length -gt 10000000) {
+              $downloaded = $true
+              break
+            }
+          }
+          if (-not $downloaded) {
+            throw "Failed to download FFmpeg from all mirrors"
+          }
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
           $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           if (-not $ffmpegExe) {
