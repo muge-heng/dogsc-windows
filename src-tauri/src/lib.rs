@@ -1,3 +1,4 @@
+mod agent_cli;
 mod audio_capture;
 mod capture;
 mod exporter;
@@ -24,6 +25,7 @@ struct AppState {
     active_recording: Mutex<Option<capture::ActiveRecordingSession>>,
     active_export: Mutex<Option<exporter::FramePipeExportJob>>,
     mcp_server: Mutex<Option<mcp_server::McpServerHandle>>,
+    active_cli: Mutex<Option<agent_cli::ActiveCliHandle>>,
 }
 
 #[tauri::command]
@@ -344,6 +346,76 @@ fn toggle_memo_window(app: AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
+
+#[tauri::command]
+fn respond_mcp_tool_call(
+    state: State<'_, AppState>,
+    request_id: String,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
+) -> bool {
+    if let Ok(guard) = state.mcp_server.lock() {
+        if let Some(srv) = guard.as_ref() {
+            return srv.resolve_pending(&request_id, result, error);
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn detect_agent_clis() -> Vec<agent_cli::AgentCliInfo> {
+    agent_cli::detect_agent_clis()
+}
+
+#[tauri::command]
+fn run_agent_cli_turn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: agent_cli::AgentCliRunRequest,
+) -> Result<bool, String> {
+    // Ensure local MCP bridge is running before spawning the CLI agent
+    {
+        let mut mcp_guard = state
+            .mcp_server
+            .lock()
+            .map_err(|_| "MCP 状态锁异常".to_string())?;
+        if mcp_guard.is_none() {
+            let srv = mcp_server::McpServerHandle::start(app.clone())?;
+            *mcp_guard = Some(srv);
+        }
+    }
+    // Stop any previous running CLI turn
+    {
+        let mut cli_guard = state
+            .active_cli
+            .lock()
+            .map_err(|_| "CLI 状态锁异常".to_string())?;
+        if let Some(prev) = cli_guard.take() {
+            agent_cli::kill_child_process(&prev.child);
+        }
+        let handle = agent_cli::spawn_agent_cli_turn(app, request)?;
+        *cli_guard = Some(handle);
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn stop_agent_cli_turn(state: State<'_, AppState>) -> Result<bool, String> {
+    let mut cli_guard = state
+        .active_cli
+        .lock()
+        .map_err(|_| "CLI 状态锁异常".to_string())?;
+    if let Some(prev) = cli_guard.take() {
+        agent_cli::kill_child_process(&prev.child);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub fn run_mcp_stdio() {
+    mcp_server::run_stdio_mcp_bridge();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let encoder = performance::probe_best_hardware_encoder();
@@ -353,6 +425,7 @@ pub fn run() {
             active_recording: Mutex::new(None),
             active_export: Mutex::new(None),
             mcp_server: Mutex::new(None),
+            active_cli: Mutex::new(None),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -395,6 +468,18 @@ pub fn run() {
             }
             if let Some(memo) = app.get_webview_window("memo") {
                 let _ = window_affinity::set_window_capture_exclusion(&memo, true);
+            }
+            // Auto-start local MCP bridge (127.0.0.1:41739) so Claude Code / Codex / Antigravity CLI can connect immediately
+            {
+                let app_handle = app.handle().clone();
+                let state = app.state::<AppState>();
+                if let Ok(mut guard) = state.mcp_server.lock() {
+                    if guard.is_none() {
+                        if let Ok(srv) = mcp_server::McpServerHandle::start(app_handle) {
+                            *guard = Some(srv);
+                        }
+                    }
+                }
             }
             // Background Win32 global hotkey watcher (Ctrl+Alt+R toggles recording from any app)
             #[cfg(target_os = "windows")]
@@ -453,6 +538,10 @@ pub fn run() {
             start_mcp_server,
             stop_mcp_server,
             get_mcp_status,
+            respond_mcp_tool_call,
+            detect_agent_clis,
+            run_agent_cli_turn,
+            stop_agent_cli_turn,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DogSC Windows application");

@@ -1,10 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  detectAgentClis,
   detectAudioSilences,
   getMcpStatus,
+  isTauriEnvironment,
+  respondMcpToolCall,
+  runAgentCliTurn,
   startMcpServer,
+  stopAgentCliTurn,
   stopMcpServer,
+  type AgentCliInfo,
+  type AgentCliStreamEvent,
   type McpServerStatus,
+  type McpToolCallPayload,
 } from '../bridge/nativeBridge';
 import { getTotalOutputDuration, mapPointerEventsBySegment } from '../core/timelineMap';
 import {
@@ -49,6 +57,45 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
   const [aiRound, setAiRound] = useState(0);
   const [aiElapsedSec, setAiElapsedSec] = useState(0);
   const aiAbortRef = useRef<AbortController | null>(null);
+
+  // Upstream Mac DogSC native CLI Agent mode (Claude Code / Codex / Antigravity CLI) vs Direct API mode
+  const [agentMode, setAgentMode] = useState<'cli' | 'api'>(() => {
+    try {
+      return localStorage.getItem('dogsc_agent_mode_v1') === 'api' ? 'api' : 'cli';
+    } catch {
+      return 'cli';
+    }
+  });
+  const [cliProvider, setCliProvider] = useState<'claude' | 'codex' | 'agy'>(() => {
+    try {
+      const saved = localStorage.getItem('dogsc_cli_provider_v1');
+      if (saved === 'codex' || saved === 'agy') return saved;
+      return 'claude';
+    } catch {
+      return 'claude';
+    }
+  });
+  const [cliModel, setCliModel] = useState<string>(() => {
+    try {
+      return localStorage.getItem('dogsc_cli_model_v1') ?? 'sonnet';
+    } catch {
+      return 'sonnet';
+    }
+  });
+  const [cliEffort, setCliEffort] = useState<string>(() => {
+    try {
+      return localStorage.getItem('dogsc_cli_effort_v1') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [cliInfos, setCliInfos] = useState<AgentCliInfo[]>([]);
+  const [cliLiveStatus, setCliLiveStatus] = useState<string>('');
+  const activeCliTurnRef = useRef<string | null>(null);
+  const cliTurnStepsRef = useRef<AiStepLog[]>([]);
+  const executeToolRef = useRef<
+    ((toolName: string, args: Record<string, unknown>) => Promise<AiToolExecutionResult>) | null
+  >(null);
   const [asrBusy, setAsrBusy] = useState(false);
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus>({
     running: false,
@@ -62,8 +109,136 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
   const [fillerMatches, setFillerMatches] = useState<SpeechFillerMatch[]>([]);
   const [speechChecked, setSpeechChecked] = useState(false);
 
+  const refreshClis = () => {
+    void detectAgentClis().then(setCliInfos);
+  };
+
   useEffect(() => {
     void getMcpStatus().then(setMcpStatus);
+    refreshClis();
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dogsc_agent_mode_v1', agentMode);
+    } catch {
+      // ignore
+    }
+  }, [agentMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dogsc_cli_provider_v1', cliProvider);
+    } catch {
+      // ignore
+    }
+  }, [cliProvider]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dogsc_cli_model_v1', cliModel);
+    } catch {
+      // ignore
+    }
+  }, [cliModel]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dogsc_cli_effort_v1', cliEffort);
+    } catch {
+      // ignore
+    }
+  }, [cliEffort]);
+
+  // Persistent bidirectional MCP tool listener + native CLI NDJSON event listener
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    void import('@tauri-apps/api/event').then(async ({ listen }) => {
+      if (disposed) return;
+      const unMcp = await listen<McpToolCallPayload>('dogsc-mcp-tool-call', async (ev) => {
+        const { requestId, tool, arguments: args } = ev.payload;
+        try {
+          const fn = executeToolRef.current;
+          if (!fn) {
+            await respondMcpToolCall(requestId, null, '编辑器工具执行器尚未初始化');
+            return;
+          }
+          const execRes = await fn(tool, args || {});
+          cliTurnStepsRef.current = [...cliTurnStepsRef.current, execRes.step];
+          setLiveAiSteps((prev) => [...prev, execRes.step]);
+          await respondMcpToolCall(requestId, execRes.result, null);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await respondMcpToolCall(requestId, null, msg);
+        }
+      });
+      unlisteners.push(unMcp);
+
+      const unCli = await listen<AgentCliStreamEvent>('dogsc-cli-event', (ev) => {
+        const payload = ev.payload;
+        if (!activeCliTurnRef.current || payload.turnId !== activeCliTurnRef.current) return;
+
+        if (payload.kind === 'activity') {
+          const line = payload.detail
+            ? `${payload.title ?? '执行中'}：${payload.detail.slice(-90)}`
+            : payload.title ?? '正在执行...';
+          setCliLiveStatus(line);
+        } else if (payload.kind === 'message' && payload.text) {
+          setAiMessages((prev) => [
+            ...prev,
+            { id: nextUid('cli-m'), role: 'assistant', text: payload.text! },
+          ]);
+        } else if (payload.kind === 'done') {
+          const steps = cliTurnStepsRef.current;
+          const replyText =
+            payload.text ||
+            (steps.length > 0
+              ? `CLI 已完成 ${steps.filter((s) => !s.readOnly).length} 项编辑操作，随时可按 Ctrl+Z 撤销。`
+              : '');
+          if (replyText || steps.length > 0) {
+            setAiMessages((prev) => [
+              ...prev,
+              {
+                id: nextUid('cli-done'),
+                role: 'assistant',
+                text: replyText || '已完成。',
+                steps: steps.length > 0 ? steps : undefined,
+              },
+            ]);
+          }
+          activeCliTurnRef.current = null;
+          cliTurnStepsRef.current = [];
+          setCliLiveStatus('');
+          setLiveAiSteps([]);
+          setAiBusy(false);
+        } else if (payload.kind === 'error') {
+          const steps = cliTurnStepsRef.current;
+          setAiMessages((prev) => [
+            ...prev,
+            {
+              id: nextUid('cli-err'),
+              role: 'assistant',
+              text: payload.text || 'CLI 未完成本次请求。',
+              steps: steps.length > 0 ? steps : undefined,
+            },
+          ]);
+          activeCliTurnRef.current = null;
+          cliTurnStepsRef.current = [];
+          setCliLiveStatus('');
+          setLiveAiSteps([]);
+          setAiBusy(false);
+        }
+      });
+      unlisteners.push(unCli);
+    });
+
+    return () => {
+      disposed = true;
+      for (const u of unlisteners) u();
+    };
   }, []);
 
   useEffect(() => {
@@ -635,10 +810,68 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
         };
     }
   };
+  executeToolRef.current = executeToolAction;
+
+  const handleStopAi = () => {
+    if (agentMode === 'cli') {
+      void stopAgentCliTurn();
+    } else {
+      aiAbortRef.current?.abort();
+    }
+  };
 
   const handleSendAi = async (overridePrompt?: string) => {
     const clean = (overridePrompt ?? aiInput).trim();
     if (!clean || aiBusy) return;
+
+    const historyTurns = aiMessages.map((m) => ({ role: m.role, content: m.text }));
+
+    if (agentMode === 'cli') {
+      if (!isTauriEnvironment()) {
+        store.flashNotice('原生 CLI 代理模式需要在 Windows 11 客户端中运行');
+        return;
+      }
+      const userMsg: AiMessage = { id: nextUid('u'), role: 'user', text: clean };
+      setAiMessages((prev) => [...prev, userMsg]);
+      if (!overridePrompt) setAiInput('');
+      setLiveAiSteps([]);
+      cliTurnStepsRef.current = [];
+      setCliLiveStatus(`正在启动 ${cliProvider} CLI...`);
+      setAiElapsedSec(0);
+      setAiBusy(true);
+
+      const turnId = nextUid('turn');
+      activeCliTurnRef.current = turnId;
+      const proj = store.getLatestProject();
+      const totalDur = getTotalOutputDuration(proj.segments);
+      const snapshot = `[当前工程快照] 名称="${proj.name}" | 总时长=${totalDur.toFixed(2)}s | 播放头=${store.currentTime.toFixed(2)}s | 主轨片段=${proj.segments.length} | 缩放段=${proj.zoomClips.length} | 3D运镜=${proj.screen3DClips.length} | 遮罩=${proj.masks.length} | 动效=${proj.htmlMotions.length} | 字幕=${proj.subtitles.length} | 鼠标事件=${proj.pointerEvents.length} | 画布=${proj.appearance.aspectRatio}`;
+
+      try {
+        await runAgentCliTurn({
+          turnId,
+          provider: cliProvider,
+          model: cliModel.trim() || null,
+          effort: cliEffort.trim() || null,
+          request: clean,
+          projectSnapshot: snapshot,
+          history: historyTurns,
+        });
+        void getMcpStatus().then(setMcpStatus);
+      } catch (err) {
+        activeCliTurnRef.current = null;
+        setCliLiveStatus('');
+        setAiBusy(false);
+        setAiMessages((prev) => [
+          ...prev,
+          {
+            id: nextUid('cli-boot-err'),
+            role: 'assistant',
+            text: err instanceof Error ? err.message : '启动本机 CLI 失败',
+          },
+        ]);
+      }
+      return;
+    }
 
     const isLocalOllama =
       aiConfig.baseUrl.includes('localhost') || aiConfig.baseUrl.includes('127.0.0.1');
@@ -648,7 +881,6 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
       return;
     }
 
-    const historyTurns = aiMessages.map((m) => ({ role: m.role, content: m.text }));
     const userMsg: AiMessage = { id: nextUid('u'), role: 'user', text: clean };
     setAiMessages((prev) => [...prev, userMsg]);
     if (!overridePrompt) setAiInput('');
@@ -993,25 +1225,115 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
 
         {store.leftTab === 'ai' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
-            {/* Real Local Loopback MCP Server Card */}
-            <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {/* Agent Engine Switcher: Upstream Native CLI (Claude / Codex / agy) vs Direct API */}
+            <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="control-row">
-                <span style={{ fontWeight: 600, fontSize: 12 }}>本地 MCP 服务</span>
+                <span style={{ fontWeight: 600, fontSize: 12 }}>AI 代理模式</span>
+                <div className="chip-row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`chip-btn ${agentMode === 'cli' ? 'active' : ''}`}
+                    onClick={() => setAgentMode('cli')}
+                  >
+                    原版 CLI
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip-btn ${agentMode === 'api' ? 'active' : ''}`}
+                    onClick={() => setAgentMode('api')}
+                  >
+                    直连 API
+                  </button>
+                </div>
+              </div>
+
+              {agentMode === 'cli' && (
+                <>
+                  <div className="chip-row" style={{ gap: 4 }}>
+                    {(['claude', 'codex', 'agy'] as const).map((p) => {
+                      const info = cliInfos.find((c) => c.provider === p);
+                      const label =
+                        p === 'claude' ? 'Claude Code' : p === 'codex' ? 'Codex' : 'Antigravity';
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          className={`chip-btn ${cliProvider === p ? 'active' : ''}`}
+                          onClick={() => {
+                            setCliProvider(p);
+                            if (p === 'claude' && !['sonnet', 'opus', 'haiku'].includes(cliModel)) {
+                              setCliModel('sonnet');
+                            } else if (p !== 'claude' && ['sonnet', 'opus', 'haiku'].includes(cliModel)) {
+                              setCliModel('');
+                            }
+                          }}
+                        >
+                          {label}
+                          {info?.installed ? ` ✓` : ''}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      className="chip-btn"
+                      onClick={refreshClis}
+                      title="重新检测本机 CLI"
+                    >
+                      刷新
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const activeInfo = cliInfos.find((c) => c.provider === cliProvider);
+                    return (
+                      <div className="tabular" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                        {activeInfo?.installed
+                          ? `已检测到 ${activeInfo.displayName}${activeInfo.version ? ` v${activeInfo.version}` : ''} · 自动挂载 21 项 MCP 工具`
+                          : `未检测到 ${cliProvider} CLI（请先在终端安装并登录）`}
+                      </div>
+                    );
+                  })()}
+
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      className="text-field"
+                      placeholder={
+                        cliProvider === 'claude'
+                          ? '模型 (sonnet / opus / haiku)'
+                          : '模型 (留空使用 CLI 默认)'
+                      }
+                      value={cliModel}
+                      onChange={(e) => setCliModel(e.target.value)}
+                    />
+                    <input
+                      className="text-field"
+                      style={{ width: 92 }}
+                      placeholder="思考强度"
+                      value={cliEffort}
+                      onChange={(e) => setCliEffort(e.target.value)}
+                    />
+                  </div>
+                </>
+              )}
+
+              <div className="control-row" style={{ paddingTop: 2, borderTop: '1px solid var(--border-subtle)' }}>
+                <span className="tabular" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                  本地 MCP 桥接：{mcpStatus.running ? '运行中 (41739)' : '未启动'}
+                </span>
                 <button
                   className={`switch-btn ${mcpStatus.running ? 'on' : ''}`}
                   onClick={() => void toggleMcp()}
                   aria-label="开关本地 MCP 服务"
                 />
               </div>
-              <div className="tabular" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-                {mcpStatus.running ? `运行中 · ${mcpStatus.endpoint}` : '未启动 (127.0.0.1:41739)'}
-              </div>
             </div>
 
-            {/* Real OpenAI-Compatible API Config Card */}
+            {/* Real OpenAI-Compatible API Config Card (shown in Direct API mode or for Whisper) */}
             <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="control-row">
-                <span style={{ fontWeight: 600, fontSize: 12 }}>模型接口配置</span>
+                <span style={{ fontWeight: 600, fontSize: 12 }}>
+                  {agentMode === 'api' ? '直连 API / Whisper 配置' : 'Whisper 语音转字幕接口'}
+                </span>
                 <button
                   className="chip-btn"
                   onClick={() => setShowAiConfig((v) => !v)}
@@ -1191,13 +1513,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                         }}
                       >
                         <span className="tabular">
-                          多轮执行中 · 第 {aiRound} 轮 · {aiElapsedSec}s
+                          {agentMode === 'cli' ? `${cliLiveStatus || `${cliProvider} CLI 执行中`} · ${aiElapsedSec}s` : `多轮执行中 · 第 ${aiRound} 轮 · ${aiElapsedSec}s`}
                         </span>
                         <button
                           type="button"
                           className="chip-btn"
                           style={{ padding: '1px 7px', fontSize: 10.5 }}
-                          onClick={() => aiAbortRef.current?.abort()}
+                          onClick={handleStopAi}
                         >
                           停止
                         </button>
@@ -1239,7 +1561,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                   type="button"
                   className="chip-btn"
                   style={{ height: 28, whiteSpace: 'nowrap' }}
-                  onClick={() => aiAbortRef.current?.abort()}
+                  onClick={handleStopAi}
                 >
                   停止
                 </button>

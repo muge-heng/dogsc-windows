@@ -434,3 +434,82 @@ export async function detectAudioSilences(
     return [];
   }
 }
+
+export interface AgentCliInfo {
+  provider: 'claude' | 'codex' | 'agy';
+  displayName: string;
+  executableName: string;
+  installed: boolean;
+  path?: string | null;
+  version?: string | null;
+}
+
+export interface AgentCliRunRequest {
+  turnId: string;
+  provider: 'claude' | 'codex' | 'agy';
+  model?: string | null;
+  effort?: string | null;
+  request: string;
+  projectSnapshot: string;
+  history: { role: 'user' | 'assistant'; content: string }[];
+}
+
+export interface AgentCliStreamEvent {
+  turnId: string;
+  kind: 'activity' | 'message' | 'done' | 'error';
+  activityKind?: 'thinking' | 'tool' | 'writing' | null;
+  title?: string | null;
+  detail?: string | null;
+  text?: string | null;
+}
+
+export interface McpToolCallPayload {
+  requestId: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+export async function respondMcpToolCall(
+  requestId: string,
+  result: unknown,
+  error: string | null = null
+): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    return await tauriInvoke<boolean>('respond_mcp_tool_call', {
+      requestId,
+      result: error ? null : result,
+      error,
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function detectAgentClis(): Promise<AgentCliInfo[]> {
+  if (!isTauriEnvironment()) {
+    return [
+      { provider: 'claude', displayName: 'Claude Code', executableName: 'claude', installed: false },
+      { provider: 'codex', displayName: 'Codex', executableName: 'codex', installed: false },
+      { provider: 'agy', displayName: 'Antigravity CLI', executableName: 'agy', installed: false },
+    ];
+  }
+  try {
+    return await tauriInvoke<AgentCliInfo[]>('detect_agent_clis');
+  } catch {
+    return [];
+  }
+}
+
+export async function runAgentCliTurn(request: AgentCliRunRequest): Promise<boolean> {
+  return tauriInvoke<boolean>('run_agent_cli_turn', { request });
+}
+
+export async function stopAgentCliTurn(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    return await tauriInvoke<boolean>('stop_agent_cli_turn');
+  } catch {
+    return false;
+  }
+}
