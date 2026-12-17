@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PointerEventRecord, RecordingSegment } from '../types';
-import { DOGSC_TOOLS, getSpecialistGuide } from '../../engine/aiAssistant';
+import { DEFAULT_MAX_AGENT_ROUNDS, DOGSC_TOOLS, compactMessagesForLongRun, getSpecialistGuide } from '../../engine/aiAssistant';
 import { planAutoZoomClips } from '../autoZoomPlanner';
 import {
   ZOOM_BEZIER_PRESETS,

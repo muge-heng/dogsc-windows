@@ -17,6 +17,7 @@ import {
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../core/srt';
 import type { HTMLMotionOverlay } from '../core/types';
 import {
+  DEFAULT_MAX_AGENT_ROUNDS,
   getSpecialistGuide,
   loadAiProviderConfig,
   runRealAiEdit,
@@ -46,6 +47,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
   const [aiConfig, setAiConfig] = useState<AiProviderConfig>(() => loadAiProviderConfig());
   const [showAiConfig, setShowAiConfig] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiRound, setAiRound] = useState(0);
+  const [aiElapsedSec, setAiElapsedSec] = useState(0);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const [asrBusy, setAsrBusy] = useState(false);
   const [mcpStatus, setMcpStatus] = useState<McpServerStatus>({
     running: false,
@@ -62,6 +66,18 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
   useEffect(() => {
     void getMcpStatus().then(setMcpStatus);
   }, []);
+
+  useEffect(() => {
+    if (!aiBusy) {
+      setAiElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setAiElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiBusy]);
 
   const updateAiConfig = (patch: Partial<AiProviderConfig>) => {
     setAiConfig((prev) => {
@@ -638,7 +654,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
     setAiMessages((prev) => [...prev, userMsg]);
     if (!overridePrompt) setAiInput('');
     setLiveAiSteps([]);
+    setAiRound(1);
+    setAiElapsedSec(0);
     setAiBusy(true);
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
 
     try {
       const res = await runRealAiEdit(
@@ -648,7 +668,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
         store.currentTime,
         executeToolAction,
         historyTurns,
-        (step) => setLiveAiSteps((prev) => [...prev, step])
+        (step) => setLiveAiSteps((prev) => [...prev, step]),
+        {
+          signal: controller.signal,
+          onRoundChange: (r) => setAiRound(r),
+        }
       );
       setAiMessages((prev) => [
         ...prev,
@@ -669,7 +693,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
         },
       ]);
     } finally {
+      aiAbortRef.current = null;
       setLiveAiSteps([]);
+      setAiRound(0);
       setAiBusy(false);
     }
   };
@@ -1058,6 +1084,24 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                     value={aiConfig.whisperModel}
                     onChange={(e) => updateAiConfig({ whisperModel: e.target.value })}
                   />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ fontSize: 11, color: 'var(--text-tertiary)', whiteSpace: 'nowrap' }}>
+                      最大循环轮次
+                    </span>
+                    <input
+                      className="text-field tabular"
+                      type="number"
+                      min={1}
+                      max={800}
+                      value={aiConfig.maxRounds ?? DEFAULT_MAX_AGENT_ROUNDS}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        if (Number.isFinite(n)) {
+                          updateAiConfig({ maxRounds: Math.min(800, Math.max(1, Math.floor(n))) });
+                        }
+                      }}
+                    />
+                  </div>
                 </>
               )}
             </div>
@@ -1154,8 +1198,27 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                   ))}
                   {aiBusy && (
                     <div className="card-box" style={{ background: 'var(--panel-raised)' }}>
-                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent)' }}>
-                        正在多轮分析与执行...
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        <span className="tabular">
+                          多轮执行中 · 第 {aiRound}/{aiConfig.maxRounds ?? DEFAULT_MAX_AGENT_ROUNDS} 轮 · {aiElapsedSec}s
+                        </span>
+                        <button
+                          type="button"
+                          className="chip-btn"
+                          style={{ padding: '1px 7px', fontSize: 10.5 }}
+                          onClick={() => aiAbortRef.current?.abort()}
+                        >
+                          停止
+                        </button>
                       </div>
                       {liveAiSteps.length > 0 && (
                         <div className="ai-step-list">
@@ -1189,9 +1252,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
               />
-              <button type="submit" className="export-btn" disabled={aiBusy} style={{ height: 28 }}>
-                发送
-              </button>
+              {aiBusy ? (
+                <button
+                  type="button"
+                  className="chip-btn"
+                  style={{ height: 28, whiteSpace: 'nowrap' }}
+                  onClick={() => aiAbortRef.current?.abort()}
+                >
+                  停止
+                </button>
+              ) : (
+                <button type="submit" className="export-btn" style={{ height: 28 }}>
+                  发送
+                </button>
+              )}
             </form>
           </div>
         )}
