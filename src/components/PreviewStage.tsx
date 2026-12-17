@@ -312,6 +312,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         if (
           vid &&
           store.project.sourceVideoUrl &&
+          !vid.seeking &&
           Math.abs(vid.currentTime - hit.sourceTime) > driftThreshold
         ) {
           vid.currentTime = hit.sourceTime;
@@ -319,6 +320,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         if (
           camVid &&
           store.project.sourceWebcamUrl &&
+          !camVid.seeking &&
           Math.abs(camVid.currentTime - hit.sourceTime) > driftThreshold
         ) {
           camVid.currentTime = hit.sourceTime;
@@ -541,7 +543,8 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
             aspectRatio: frameAspectStyle[store.project.appearance.aspectRatio],
             height: store.project.appearance.aspectRatio === '9:16' ? '100%' : 'auto',
             width: store.project.appearance.aspectRatio === '9:16' ? 'auto' : '100%',
-            maxWidth: store.project.appearance.aspectRatio === '16:9' ? '920px' : '560px',
+            maxWidth: '100%',
+            maxHeight: '100%',
           }}
         >
           <canvas ref={canvasRef} className="stage-canvas" />

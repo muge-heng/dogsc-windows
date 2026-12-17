@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  detectAudioSilences,
   getMcpStatus,
   startMcpServer,
   stopMcpServer,
   type McpServerStatus,
 } from '../bridge/nativeBridge';
+import { getTotalOutputDuration, mapPointerEventsBySegment } from '../core/timelineMap';
 import {
   alignAndSplitLongSubtitles,
   findSpeechFillers,
@@ -13,13 +15,16 @@ import {
   type SpeechRepeatMatch,
 } from '../core/speechAnalysis';
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../core/srt';
-import type { AspectRatioPreset, BackgroundStyleKind, HTMLMotionOverlay } from '../core/types';
+import type { HTMLMotionOverlay } from '../core/types';
 import {
+  getSpecialistGuide,
   loadAiProviderConfig,
   runRealAiEdit,
   saveAiProviderConfig,
   transcribeVideoWithWhisper,
   type AiProviderConfig,
+  type AiStepLog,
+  type AiToolExecutionResult,
 } from '../engine/aiAssistant';
 import { nextUid, type EditorStore } from '../store/editorStore';
 import { IconPlus, IconSparkles } from './Icons';
@@ -32,7 +37,7 @@ interface AiMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  actionSummary?: string;
+  steps?: AiStepLog[];
 }
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
@@ -49,6 +54,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
 
   const [aiInput, setAiInput] = useState('');
   const [aiMessages, setAiMessages] = useState<AiMessage[]>([]);
+  const [liveAiSteps, setLiveAiSteps] = useState<AiStepLog[]>([]);
   const [repeatMatches, setRepeatMatches] = useState<SpeechRepeatMatch[]>([]);
   const [fillerMatches, setFillerMatches] = useState<SpeechFillerMatch[]>([]);
   const [speechChecked, setSpeechChecked] = useState(false);
@@ -127,76 +133,522 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
     }
   };
 
-  const executeToolAction = (toolName: string, args: Record<string, unknown>): string => {
+  const executeToolAction = async (
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<AiToolExecutionResult> => {
+    const proj = store.getLatestProject();
+    const totalDur = getTotalOutputDuration(proj.segments);
+    const num = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+
     switch (toolName) {
-      case 'split_at_playhead':
-        store.splitAtPlayhead();
-        return '已在播放头切分主轨道';
-      case 'regenerate_auto_zoom': {
-        const scale = typeof args.scale === 'number' ? args.scale : 1.55;
+      case 'app_help': {
+        const topic = typeof args.topic === 'string' ? args.topic : '';
+        const res = getSpecialistGuide(topic);
+        return {
+          result: res,
+          step: {
+            tool: toolName,
+            title: `读取专项规范 (${topic || '使用说明'})`,
+            readOnly: true,
+          },
+        };
+      }
+      case 'project_summary': {
+        return {
+          result: {
+            name: proj.name,
+            outputDuration: Number(totalDur.toFixed(3)),
+            playhead: Number(store.currentTime.toFixed(3)),
+            counts: {
+              segments: proj.segments.length,
+              zooms: proj.zoomClips.length,
+              screen3D: proj.screen3DClips.length,
+              masks: proj.masks.length,
+              htmlMotions: proj.htmlMotions.length,
+              subtitles: proj.subtitles.length,
+              markers: proj.markers.length,
+              pointerEvents: proj.pointerEvents.length,
+            },
+            appearance: proj.appearance,
+          },
+          step: { tool: toolName, title: '读取了工程概览', readOnly: true },
+        };
+      }
+      case 'timeline_get': {
+        let outCursor = 0;
+        const segments = proj.segments.map((s) => {
+          const outDur = s.isFreezeFrame ? s.sourceDuration : s.sourceDuration / Math.max(0.25, s.playbackRate);
+          const item = {
+            id: s.id,
+            label: s.label,
+            outputStart: Number(outCursor.toFixed(3)),
+            outputEnd: Number((outCursor + outDur).toFixed(3)),
+            sourceStart: s.sourceStart,
+            sourceDuration: s.sourceDuration,
+            playbackRate: s.playbackRate,
+            isFreezeFrame: Boolean(s.isFreezeFrame),
+          };
+          outCursor += outDur;
+          return item;
+        });
+        const sortedZooms = [...proj.zoomClips].sort((a, b) => a.startTime - b.startTime);
+        const zoomJoins = sortedZooms.slice(0, -1).map((z, i) => ({
+          leftId: z.id,
+          rightId: sortedZooms[i + 1].id,
+          gap: Number((sortedZooms[i + 1].startTime - z.endTime).toFixed(3)),
+          continuousHandoff: Math.abs(sortedZooms[i + 1].startTime - z.endTime) <= 1 / 120,
+        }));
+        return {
+          result: {
+            outputDuration: Number(totalDur.toFixed(3)),
+            segments,
+            zooms: sortedZooms,
+            zoomJoins,
+            screen3D: proj.screen3DClips,
+            masks: proj.masks,
+            htmlMotions: proj.htmlMotions,
+            subtitles: proj.subtitles.map((c) => ({
+              id: c.id,
+              startTime: c.startTime,
+              endTime: c.endTime,
+              primaryText: c.primaryText,
+              secondaryText: c.secondaryText,
+            })),
+            markers: proj.markers,
+            clipGroups: proj.clipGroups,
+          },
+          step: { tool: toolName, title: '读取了完整时间轴', readOnly: true },
+        };
+      }
+      case 'pointer_events': {
+        const from = num(args.from, 0);
+        const to = num(args.to, totalDur);
+        const includeMoves = args.includeMoves === true;
+        const mapped = mapPointerEventsBySegment(proj.segments, proj.pointerEvents).flatMap(
+          (s) => s.events
+        );
+        const clicks = mapped
+          .filter(
+            (e) =>
+              (e.kind === 'leftClick' || e.kind === 'rightClick') &&
+              e.time >= from &&
+              e.time <= to
+          )
+          .map((e) => ({
+            time: Number(e.time.toFixed(3)),
+            kind: e.kind,
+            x: Number(e.location.x.toFixed(3)),
+            y: Number(e.location.y.toFixed(3)),
+          }));
+        const moves = includeMoves
+          ? mapped
+              .filter((e) => e.kind === 'move' && e.time >= from && e.time <= to)
+              .filter((_, i) => i % 6 === 0)
+              .slice(0, 120)
+              .map((e) => ({
+                time: Number(e.time.toFixed(3)),
+                x: Number(e.location.x.toFixed(3)),
+                y: Number(e.location.y.toFixed(3)),
+              }))
+          : undefined;
+        return {
+          result: { clickCount: clicks.length, clicks, moves },
+          step: {
+            tool: toolName,
+            title: `读取了鼠标点击轨迹 (${clicks.length} 次点击)`,
+            readOnly: true,
+          },
+        };
+      }
+      case 'audio_analyze_edits': {
+        const repeats = findSpeechRepeats(proj.subtitles);
+        const fillers = findSpeechFillers(proj.subtitles);
+        let silences: { start: number; end: number; duration: number }[] = [];
+        if (proj.sourceVideoPath) {
+          try {
+            const minDur = num(args.minSilenceSeconds, 0.45);
+            const noiseDb = num(args.noiseDb, -34);
+            silences = await detectAudioSilences(proj.sourceVideoPath, noiseDb, minDur);
+          } catch {
+            silences = [];
+          }
+        }
+        return {
+          result: {
+            outputDuration: Number(totalDur.toFixed(3)),
+            silences: silences.slice(0, 60),
+            repeatedPhrases: repeats,
+            fillers,
+          },
+          step: {
+            tool: toolName,
+            title: `语音与静音分析 (${silences.length} 处停顿 · ${repeats.length} 处重复)`,
+            readOnly: true,
+          },
+        };
+      }
+      case 'timeline_cut': {
+        const rawRanges = Array.isArray(args.ranges) ? args.ranges : [];
+        const ranges = rawRanges
+          .map((r: Record<string, unknown>) => ({
+            start: num(r?.start, -1),
+            end: num(r?.end, -1),
+          }))
+          .filter((r) => r.start >= 0 && r.end > r.start + 0.03);
+        const cutCount = store.cutOutputRanges(ranges);
+        const newDur = getTotalOutputDuration(store.getLatestProject().segments);
+        return {
+          result: { cutCount, newOutputDuration: Number(newDur.toFixed(3)) },
+          step: {
+            tool: toolName,
+            title: `波纹剪除了 ${cutCount} 处区间`,
+            detail: `新总时长 ${newDur.toFixed(1)}s`,
+            time: ranges[0]?.start,
+            readOnly: false,
+          },
+        };
+      }
+      case 'timeline_split': {
+        const t = num(args.time, store.currentTime);
+        const ok = store.splitAtOutputTime(t);
+        return {
+          result: { ok, time: t },
+          step: {
+            tool: toolName,
+            title: ok ? `在 ${t.toFixed(2)}s 切分主轨` : `无法在 ${t.toFixed(2)}s 切分`,
+            time: t,
+            readOnly: !ok,
+          },
+        };
+      }
+      case 'timeline_remove': {
+        const ids = Array.isArray(args.ids)
+          ? args.ids.filter((x): x is string => typeof x === 'string')
+          : [];
+        const removed = store.removeClipsByIds(ids);
+        return {
+          result: { removed },
+          step: {
+            tool: toolName,
+            title: `删除了 ${removed} 个时间轴片段`,
+            readOnly: false,
+          },
+        };
+      }
+      case 'timeline_update': {
+        const changes = Array.isArray(args.changes) ? args.changes : [];
+        let updated = 0;
+        for (const ch of changes) {
+          if (ch && typeof ch.id === 'string' && ch.patch && typeof ch.patch === 'object') {
+            if (store.updateClipById(ch.id, ch.patch as Record<string, unknown>)) {
+              updated += 1;
+            }
+          }
+        }
+        return {
+          result: { updated },
+          step: {
+            tool: toolName,
+            title: `局部更新了 ${updated} 个片段属性`,
+            readOnly: false,
+          },
+        };
+      }
+      case 'zoom_add': {
+        const start = Math.max(0, num(args.start, store.currentTime));
+        const end = Math.max(start + 0.3, num(args.end, start + 2.2));
+        const x = Math.min(Math.max(num(args.x, 0.5), 0.05), 0.95);
+        const y = Math.min(Math.max(num(args.y, 0.5), 0.05), 0.95);
+        const scale = Math.min(Math.max(num(args.scale, 1.6), 1.05), 4.0);
+        const transition = Math.min(Math.max(num(args.transition, 0.7), 0.1), 3.0);
+        const easing =
+          args.easing === 'linear' ||
+          args.easing === 'quadratic' ||
+          args.easing === 'cubic' ||
+          args.easing === 'quintic'
+            ? args.easing
+            : 'spring';
+        const paceMode = args.paceMode === 'slowPush' ? 'slowPush' : 'hold';
+        const created = store.addCustomZoomClip({
+          startTime: Number(start.toFixed(3)),
+          endTime: Number(end.toFixed(3)),
+          scale,
+          focus: { x, y },
+          origin: 'manual',
+          paceMode,
+          easing,
+          enterDuration: transition,
+          exitDuration: transition,
+        });
+        return {
+          result: created,
+          step: {
+            tool: toolName,
+            title: `添加缩放 ${scale.toFixed(2)}x`,
+            detail: `${start.toFixed(1)}s–${end.toFixed(1)}s`,
+            time: start,
+            readOnly: false,
+          },
+        };
+      }
+      case 'zoom_auto_plan': {
+        const scale = Math.min(Math.max(num(args.scale, 1.6), 1.2), 2.8);
         store.regenerateAutoZoom(scale);
-        return `已按点击轨迹重新规划自动运镜 (${scale}x)`;
+        const count = store.getLatestProject().zoomClips.length;
+        return {
+          result: { scale, zoomCount: count },
+          step: {
+            tool: toolName,
+            title: `重算自动弹簧缩放 (${scale.toFixed(2)}x · ${count} 段)`,
+            readOnly: false,
+          },
+        };
       }
-      case 'add_screen_3d':
-        store.addScreen3DAtPlayhead();
-        return '已插入 3D 动态微倾运镜段';
-      case 'add_html_motion': {
-        const tpl = (args.templateId as HTMLMotionOverlay['templateId']) || 'step-badge';
-        store.addHtmlMotion(tpl);
-        return `已添加 HTML 动效 (${tpl})`;
+      case 'motion3d_add': {
+        const start = Math.max(0, num(args.start, store.currentTime));
+        const end = Math.max(start + 0.4, num(args.end, start + 2.6));
+        const leadIn = Math.min(Math.max(num(args.leadIn, 0.6), 0.1), 2.0);
+        const created = store.addCustomScreen3DClip({
+          startTime: Number(start.toFixed(3)),
+          duration: Number((end - start).toFixed(3)),
+          leadInDuration: leadIn,
+          returnDuration: leadIn,
+          origin: args.dynamicTilt === true ? 'automatic' : 'manual',
+          paceMode: args.paceMode === 'slowPush' ? 'slowPush' : 'hold',
+          easing: 'spring',
+          dynamicTilt: args.dynamicTilt !== false,
+          target: {
+            position: { x: 0.5, y: 0.5 },
+            scale: Math.min(Math.max(num(args.scale, 1.06), 0.8), 1.6),
+            rotationX: Math.min(Math.max(num(args.rotationX, 3), -35), 35),
+            rotationY: Math.min(Math.max(num(args.rotationY, -10), -45), 45),
+            rotationZ: Math.min(Math.max(num(args.rotationZ, 0), -25), 25),
+            perspective: 0.65,
+          },
+        });
+        return {
+          result: created,
+          step: {
+            tool: toolName,
+            title: `添加 3D 运镜`,
+            detail: `${start.toFixed(1)}s–${end.toFixed(1)}s`,
+            time: start,
+            readOnly: false,
+          },
+        };
       }
-      case 'add_blur_mask': {
+      case 'highlight_add': {
+        const start = Math.max(0, num(args.start, store.currentTime));
+        const end = Math.max(start + 0.3, num(args.end, start + 3.0));
         const mode = args.mode === 'spotlight' ? 'spotlight' : 'blur';
-        store.addMask(mode);
-        return mode === 'spotlight' ? '已添加聚光遮罩' : '已添加局部柔化遮罩';
+        const created = store.addCustomMask({
+          mode,
+          startTime: Number(start.toFixed(3)),
+          endTime: Number(end.toFixed(3)),
+          x: Math.min(Math.max(num(args.x, 0.2), 0), 0.9),
+          y: Math.min(Math.max(num(args.y, 0.2), 0), 0.9),
+          width: Math.min(Math.max(num(args.width, 0.35), 0.05), 1),
+          height: Math.min(Math.max(num(args.height, 0.22), 0.05), 1),
+          cornerRadius: 12,
+          strength: Math.min(Math.max(num(args.strength, 65), 10), 100),
+        });
+        return {
+          result: created,
+          step: {
+            tool: toolName,
+            title: mode === 'spotlight' ? '添加聚光高亮遮罩' : '添加隐私柔化遮罩',
+            detail: `${start.toFixed(1)}s–${end.toFixed(1)}s`,
+            time: start,
+            readOnly: false,
+          },
+        };
       }
-      case 'update_appearance': {
-        const patch: Record<string, unknown> = {};
-        if (typeof args.aspectRatio === 'string') {
-          patch.aspectRatio = args.aspectRatio as AspectRatioPreset;
+      case 'html_create': {
+        const tpl =
+          args.templateId === 'callout-pill' ||
+          args.templateId === 'lower-third' ||
+          args.templateId === 'key-shortcut'
+            ? args.templateId
+            : 'step-badge';
+        const start = Math.max(0, num(args.start, store.currentTime));
+        const end = Math.max(start + 0.5, num(args.end, start + 3.0));
+        const created = store.addCustomHtmlMotion({
+          templateId: tpl,
+          name: typeof args.titleText === 'string' ? args.titleText.slice(0, 16) : tpl,
+          startTime: Number(start.toFixed(3)),
+          endTime: Number(end.toFixed(3)),
+          x: Math.min(Math.max(num(args.x, 22), 8), 92),
+          y: Math.min(Math.max(num(args.y, 18), 8), 84),
+          scale: Math.min(Math.max(num(args.scale, 100), 60), 160),
+          rotation: 0,
+          opacity: 100,
+          titleText: typeof args.titleText === 'string' ? args.titleText : '重点提示',
+          subtitleText: typeof args.subtitleText === 'string' ? args.subtitleText : '',
+          badgeText: typeof args.badgeText === 'string' ? args.badgeText : '',
+          accentColor: typeof args.accentColor === 'string' ? args.accentColor : '#C4633F',
+          bgColor: typeof args.bgColor === 'string' ? args.bgColor : '#FAFAF9',
+          textColor: typeof args.textColor === 'string' ? args.textColor : '#1C1C1B',
+        });
+        return {
+          result: created,
+          step: {
+            tool: toolName,
+            title: `添加图文动效「${created.titleText}」`,
+            detail: `${start.toFixed(1)}s–${end.toFixed(1)}s`,
+            time: start,
+            readOnly: false,
+          },
+        };
+      }
+      case 'subtitles_get': {
+        const cues = proj.subtitles.map((c) => ({
+          id: c.id,
+          startTime: c.startTime,
+          endTime: c.endTime,
+          primaryText: c.primaryText,
+          secondaryText: c.secondaryText,
+          tooLong: c.primaryText.length > 24,
+        }));
+        return {
+          result: { count: cues.length, cues },
+          step: {
+            tool: toolName,
+            title: `读取了现有字幕 (${cues.length} 条)`,
+            readOnly: true,
+          },
+        };
+      }
+      case 'subtitles_update_text': {
+        const updates = Array.isArray(args.cues) ? args.cues : [];
+        let changed = 0;
+        for (const u of updates) {
+          if (!u || typeof u.id !== 'string') continue;
+          const patch: Record<string, unknown> = {};
+          if (typeof u.primaryText === 'string') patch.primaryText = u.primaryText;
+          if (typeof u.secondaryText === 'string') patch.secondaryText = u.secondaryText;
+          if (Object.keys(patch).length > 0 && store.updateClipById(u.id, patch)) {
+            changed += 1;
+          }
         }
-        if (typeof args.backgroundKind === 'string') {
-          patch.backgroundKind = args.backgroundKind as BackgroundStyleKind;
+        return {
+          result: { updated: changed },
+          step: {
+            tool: toolName,
+            title: `校对/翻译了 ${changed} 条字幕`,
+            readOnly: false,
+          },
+        };
+      }
+      case 'subtitles_set': {
+        const raw = Array.isArray(args.cues) ? args.cues : [];
+        const nextCues = raw
+          .map((c: Record<string, unknown>) => ({
+            id: nextUid('sub'),
+            startTime: Number(Math.max(0, num(c?.start, 0)).toFixed(3)),
+            endTime: Number(Math.max(0.1, num(c?.end, 1)).toFixed(3)),
+            primaryText: typeof c?.primaryText === 'string' ? c.primaryText : '',
+            secondaryText: typeof c?.secondaryText === 'string' ? c.secondaryText : '',
+          }))
+          .filter((c) => c.primaryText.length > 0 && c.endTime > c.startTime);
+        store.replaceSubtitles(nextCues);
+        return {
+          result: { count: nextCues.length },
+          step: {
+            tool: toolName,
+            title: `重写了整条字幕轨 (${nextCues.length} 条)`,
+            readOnly: false,
+          },
+        };
+      }
+      case 'subtitles_align_split': {
+        const maxChars = Math.max(10, Math.min(40, num(args.maxCharsPerCue, 22)));
+        const splitCues = alignAndSplitLongSubtitles(proj.subtitles, maxChars);
+        store.replaceSubtitles(splitCues);
+        return {
+          result: { before: proj.subtitles.length, after: splitCues.length },
+          step: {
+            tool: toolName,
+            title: `智能断句对齐 (${proj.subtitles.length} → ${splitCues.length} 条)`,
+            readOnly: false,
+          },
+        };
+      }
+      case 'settings_get': {
+        return {
+          result: {
+            appearance: proj.appearance,
+            performancePreset: store.performanceConfig.preset,
+          },
+          step: { tool: toolName, title: '读取了全片画布与样式设置', readOnly: true },
+        };
+      }
+      case 'settings_set': {
+        const patch = args.patch && typeof args.patch === 'object' ? (args.patch as Record<string, unknown>) : {};
+        const allowedKeys = new Set(Object.keys(proj.appearance));
+        const filtered: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(patch)) {
+          if (allowedKeys.has(k)) filtered[k] = v;
         }
-        if (typeof args.padding === 'number') patch.padding = args.padding;
-        if (typeof args.cornerRadius === 'number') patch.cornerRadius = args.cornerRadius;
-        store.updateAppearance(patch);
-        return '已更新画布外观参数';
+        store.updateAppearance(filtered as Partial<typeof proj.appearance>);
+        return {
+          result: { updatedKeys: Object.keys(filtered) },
+          step: {
+            tool: toolName,
+            title: `调整了全片设置 (${Object.keys(filtered).join(', ') || '无变更'})`,
+            readOnly: false,
+          },
+        };
       }
       case 'set_performance_preset': {
         const preset =
           args.preset === 'eco' || args.preset === 'max' ? args.preset : 'balanced';
         store.selectPerformancePreset(preset);
-        return `已切换性能档位 (${preset})`;
+        return {
+          result: { preset },
+          step: {
+            tool: toolName,
+            title: `切换性能档位 (${preset})`,
+            readOnly: false,
+          },
+        };
       }
       default:
-        return `未识别的工具调用: ${toolName}`;
+        return {
+          result: { error: `Unknown tool: ${toolName}` },
+          step: { tool: toolName, title: `未识别工具: ${toolName}`, readOnly: true },
+        };
     }
   };
 
-  const handleSendAi = async () => {
-    const clean = aiInput.trim();
+  const handleSendAi = async (overridePrompt?: string) => {
+    const clean = (overridePrompt ?? aiInput).trim();
     if (!clean || aiBusy) return;
 
-    const isLocalOllama = aiConfig.baseUrl.includes('localhost') || aiConfig.baseUrl.includes('127.0.0.1');
+    const isLocalOllama =
+      aiConfig.baseUrl.includes('localhost') || aiConfig.baseUrl.includes('127.0.0.1');
     if (!aiConfig.apiKey.trim() && !isLocalOllama) {
       setShowAiConfig(true);
       store.flashNotice('请先填写 API Key 或切换为本地 Ollama 地址');
       return;
     }
 
+    const historyTurns = aiMessages.map((m) => ({ role: m.role, content: m.text }));
     const userMsg: AiMessage = { id: nextUid('u'), role: 'user', text: clean };
     setAiMessages((prev) => [...prev, userMsg]);
-    setAiInput('');
+    if (!overridePrompt) setAiInput('');
+    setLiveAiSteps([]);
     setAiBusy(true);
 
     try {
       const res = await runRealAiEdit(
         aiConfig,
         clean,
-        store.project,
+        store.getLatestProject,
         store.currentTime,
-        executeToolAction
+        executeToolAction,
+        historyTurns,
+        (step) => setLiveAiSteps((prev) => [...prev, step])
       );
       setAiMessages((prev) => [
         ...prev,
@@ -204,8 +656,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
           id: nextUid('a'),
           role: 'assistant',
           text: res.reply,
-          actionSummary:
-            res.executedSummaries.length > 0 ? res.executedSummaries.join(' · ') : undefined,
+          steps: res.steps.length > 0 ? res.steps : undefined,
         },
       ]);
     } catch (err) {
@@ -218,6 +669,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
         },
       ]);
     } finally {
+      setLiveAiSteps([]);
       setAiBusy(false);
     }
   };
@@ -610,47 +1062,116 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
               )}
             </div>
 
+            <div className="ai-quick-prompts">
+              {[
+                {
+                  label: '口播精剪去停顿',
+                  prompt: '请按口播剪辑规范分析本片的静音停顿、重复口误和口头禅，帮我波纹剪除多余气口与废话。',
+                },
+                {
+                  label: '字幕校对+英译',
+                  prompt: '请按字幕规范读取全部字幕，仅修正识别错字和专有名词并补全地道英文双语译文，长句顺手断句。',
+                },
+                {
+                  label: '智能运镜+3D包装',
+                  prompt: '请先查看时间轴和鼠标点击轨迹，为关键操作规划平滑弹簧缩放，并在开场和重点处加入微倾 3D 运镜与图文步骤提示。',
+                },
+                {
+                  label: '切 9:16 竖屏',
+                  prompt: '把当前视频包装成 9:16 竖屏风格，调整合适边距圆角与暖沙/深海背景。',
+                },
+              ].map((q) => (
+                <button
+                  key={q.label}
+                  type="button"
+                  className="ai-quick-chip"
+                  disabled={aiBusy}
+                  onClick={() => void handleSendAi(q.prompt)}
+                >
+                  {q.label}
+                </button>
+              ))}
+            </div>
+
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto' }}>
-              {aiMessages.length === 0 ? (
-                <div className="recent-empty" style={{ textAlign: 'left', lineHeight: 1.5 }}>
-                  配置 OpenAI / DeepSeek / 本地 Ollama 接口后，AI 会通过真实 Function Calling 读取当前工程并直接执行剪辑，所有操作支持 Ctrl+Z 撤销。
+              {aiMessages.length === 0 && liveAiSteps.length === 0 ? (
+                <div className="recent-empty" style={{ textAlign: 'left', lineHeight: 1.55 }}>
+                  支持 21 项原版 DogSC 工具与多轮自主查改（时间轴/点击轨迹/静音口误分析/缩放/3D/遮罩/图文动效/双语字幕/全片设置）。所有写入均支持 Ctrl+Z 撤销。
                 </div>
               ) : (
-                aiMessages.map((m) => (
-                  <div
-                    key={m.id}
-                    className="card-box"
-                    style={{
-                      background: m.role === 'user' ? 'var(--control-well)' : 'var(--panel-raised)',
-                    }}
-                  >
+                <>
+                  {aiMessages.map((m) => (
                     <div
+                      key={m.id}
+                      className="card-box"
                       style={{
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        color: m.role === 'user' ? 'var(--text-tertiary)' : 'var(--accent)',
-                        marginBottom: 4,
+                        background: m.role === 'user' ? 'var(--control-well)' : 'var(--panel-raised)',
                       }}
                     >
-                      {m.role === 'user' ? '你' : aiConfig.chatModel}
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>{m.text}</div>
-                    {m.actionSummary && (
                       <div
                         style={{
-                          marginTop: 6,
-                          padding: '4px 7px',
-                          borderRadius: 6,
-                          background: 'var(--bg-deep)',
-                          fontSize: 11,
-                          color: 'var(--text-secondary)',
+                          fontSize: 10.5,
+                          fontWeight: 600,
+                          color: m.role === 'user' ? 'var(--text-tertiary)' : 'var(--accent)',
+                          marginBottom: 4,
                         }}
                       >
-                        {m.actionSummary}
+                        {m.role === 'user' ? '你' : aiConfig.chatModel}
                       </div>
-                    )}
-                  </div>
-                ))
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--text-primary)',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {m.text}
+                      </div>
+                      {m.steps && m.steps.length > 0 && (
+                        <div className="ai-step-list">
+                          {m.steps.map((st, idx) => (
+                            <div key={`${m.id}-s-${idx}`} className="ai-step-row">
+                              <span>
+                                {st.readOnly ? '· ' : '✓ '}
+                                {st.title}
+                                {st.detail ? ` (${st.detail})` : ''}
+                              </span>
+                              {typeof st.time === 'number' && (
+                                <button
+                                  type="button"
+                                  className="ai-step-jump tabular"
+                                  onClick={() => store.setCurrentTime(st.time!)}
+                                >
+                                  {st.time.toFixed(1)}s
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {aiBusy && (
+                    <div className="card-box" style={{ background: 'var(--panel-raised)' }}>
+                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent)' }}>
+                        正在多轮分析与执行...
+                      </div>
+                      {liveAiSteps.length > 0 && (
+                        <div className="ai-step-list">
+                          {liveAiSteps.map((st, idx) => (
+                            <div key={`live-${idx}`} className="ai-step-row">
+                              <span>
+                                {st.readOnly ? '· ' : '✓ '}
+                                {st.title}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
             </div>
 

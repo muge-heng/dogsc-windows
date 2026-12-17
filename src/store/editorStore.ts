@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { planAutoZoomClips } from '../core/autoZoomPlanner';
 import { createDemoProject } from '../core/demoProject';
 import { applyPerformancePreset, patchPerformanceConfig } from '../core/performance';
@@ -7,6 +7,7 @@ import { removeSilencesFromSegments } from '../core/silenceCut';
 import {
   getTotalOutputDuration,
   insertFreezeFrameAtOutputTime,
+  mapOutputTimeToSource,
   rippleDeleteSegment,
   splitSegmentAtOutputTime,
   trimSegmentEdge,
@@ -124,6 +125,8 @@ export function nextUid(prefix: string): string {
 
 export function useEditorStore() {
   const [project, setProject] = useState<ProjectState>(() => createEmptyProject());
+  const projectRef = useRef<ProjectState>(project);
+  projectRef.current = project;
   const [undoStack, setUndoStack] = useState<ProjectState[]>([]);
   const [redoStack, setRedoStack] = useState<ProjectState[]>([]);
 
@@ -156,6 +159,7 @@ export function useEditorStore() {
   const commitProject = useCallback((updater: (prev: ProjectState) => ProjectState) => {
     setProject((prev) => {
       const next = updater(prev);
+      projectRef.current = next;
       if (next === prev) return prev;
       setUndoStack((stack) => [...stack.slice(-39), prev]);
       setRedoStack([]);
@@ -949,8 +953,235 @@ export function useEditorStore() {
     [commitProject, flashNotice]
   );
 
+  const getLatestProject = useCallback(() => projectRef.current, []);
+
+  const addCustomZoomClip = useCallback(
+    (clip: Omit<ZoomAnimationClip, 'id'>): ZoomAnimationClip => {
+      const created: ZoomAnimationClip = { id: nextUid('zoom'), ...clip };
+      commitProject((prev) => ({
+        ...prev,
+        zoomClips: [...prev.zoomClips, created].sort((a, b) => a.startTime - b.startTime),
+      }));
+      return created;
+    },
+    [commitProject]
+  );
+
+  const addCustomScreen3DClip = useCallback(
+    (clip: Omit<ScreenMotionClip, 'id'>): ScreenMotionClip => {
+      const created: ScreenMotionClip = { id: nextUid('3d'), ...clip };
+      commitProject((prev) => ({
+        ...prev,
+        screen3DClips: [...prev.screen3DClips, created].sort((a, b) => a.startTime - b.startTime),
+      }));
+      return created;
+    },
+    [commitProject]
+  );
+
+  const addCustomMask = useCallback(
+    (mask: Omit<BlurSpotlightMask, 'id'>): BlurSpotlightMask => {
+      const created: BlurSpotlightMask = { id: nextUid('mask'), ...mask };
+      commitProject((prev) => ({
+        ...prev,
+        masks: [...prev.masks, created],
+      }));
+      return created;
+    },
+    [commitProject]
+  );
+
+  const addCustomHtmlMotion = useCallback(
+    (motion: Omit<HTMLMotionOverlay, 'id'>): HTMLMotionOverlay => {
+      const created: HTMLMotionOverlay = { id: nextUid('motion'), ...motion };
+      commitProject((prev) => ({
+        ...prev,
+        htmlMotions: [...prev.htmlMotions, created],
+      }));
+      return created;
+    },
+    [commitProject]
+  );
+
+  const splitAtOutputTime = useCallback(
+    (targetTime: number): boolean => {
+      const cur = projectRef.current;
+      const mapped = mapOutputTimeToSource(cur.segments, targetTime);
+      if (!mapped) return false;
+      const seg = mapped.segment;
+      const localOffset = mapped.sourceTime - seg.sourceStart;
+      if (localOffset < 0.08 || seg.sourceDuration - localOffset < 0.08) return false;
+      commitProject((prev) => {
+        const idx = prev.segments.findIndex((s) => s.id === seg.id);
+        if (idx < 0) return prev;
+        const target = prev.segments[idx];
+        const first: RecordingSegment = {
+          ...target,
+          sourceDuration: Number(localOffset.toFixed(3)),
+        };
+        const second: RecordingSegment = {
+          ...target,
+          id: nextUid('seg'),
+          label: `${target.label} (2)`,
+          sourceStart: Number((target.sourceStart + localOffset).toFixed(3)),
+          sourceDuration: Number((target.sourceDuration - localOffset).toFixed(3)),
+        };
+        const nextSegs = [...prev.segments];
+        nextSegs.splice(idx, 1, first, second);
+        return { ...prev, segments: nextSegs };
+      });
+      return true;
+    },
+    [commitProject]
+  );
+
+  const removeClipsByIds = useCallback(
+    (ids: string[]): number => {
+      const idSet = new Set(ids);
+      let removedCount = 0;
+      commitProject((prev) => {
+        const countRemoved = <T extends { id: string }>(arr: T[]) => {
+          const next = arr.filter((x) => !idSet.has(x.id));
+          removedCount += arr.length - next.length;
+          return next;
+        };
+        const nextSegs =
+          prev.segments.length > 1
+            ? prev.segments.filter((s) => !idSet.has(s.id))
+            : prev.segments;
+        if (nextSegs.length > 0) {
+          removedCount += prev.segments.length - nextSegs.length;
+        }
+        return {
+          ...prev,
+          segments: nextSegs.length > 0 ? nextSegs : prev.segments,
+          zoomClips: countRemoved(prev.zoomClips),
+          screen3DClips: countRemoved(prev.screen3DClips),
+          masks: countRemoved(prev.masks),
+          htmlMotions: countRemoved(prev.htmlMotions),
+          subtitles: countRemoved(prev.subtitles),
+          markers: countRemoved(prev.markers),
+        };
+      });
+      return removedCount;
+    },
+    [commitProject]
+  );
+
+  const updateClipById = useCallback(
+    (id: string, patch: Record<string, unknown>): boolean => {
+      let found = false;
+      commitProject((prev) => {
+        if (prev.zoomClips.some((z) => z.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            zoomClips: prev.zoomClips.map((z) =>
+              z.id === id ? { ...z, ...(patch as Partial<ZoomAnimationClip>) } : z
+            ),
+          };
+        }
+        if (prev.screen3DClips.some((c) => c.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            screen3DClips: prev.screen3DClips.map((c) => {
+              if (c.id !== id) return c;
+              const targetPatch =
+                patch.target && typeof patch.target === 'object'
+                  ? { ...c.target, ...(patch.target as Partial<ScreenMotionClip['target']>) }
+                  : c.target;
+              return { ...c, ...(patch as Partial<ScreenMotionClip>), target: targetPatch };
+            }),
+          };
+        }
+        if (prev.masks.some((m) => m.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            masks: prev.masks.map((m) =>
+              m.id === id ? { ...m, ...(patch as Partial<BlurSpotlightMask>) } : m
+            ),
+          };
+        }
+        if (prev.htmlMotions.some((m) => m.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            htmlMotions: prev.htmlMotions.map((m) =>
+              m.id === id ? { ...m, ...(patch as Partial<HTMLMotionOverlay>) } : m
+            ),
+          };
+        }
+        if (prev.subtitles.some((s) => s.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            subtitles: prev.subtitles.map((s) =>
+              s.id === id ? { ...s, ...(patch as Partial<SubtitleCue>) } : s
+            ),
+          };
+        }
+        if (prev.segments.some((s) => s.id === id)) {
+          found = true;
+          return {
+            ...prev,
+            segments: prev.segments.map((s) =>
+              s.id === id ? { ...s, ...(patch as Partial<RecordingSegment>) } : s
+            ),
+          };
+        }
+        return prev;
+      });
+      return found;
+    },
+    [commitProject]
+  );
+
+  const cutOutputRanges = useCallback(
+    (ranges: { start: number; end: number }[]): number => {
+      const valid = ranges
+        .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + 0.03)
+        .sort((a, b) => a.start - b.start);
+      if (valid.length === 0) return 0;
+
+      const curSegs = projectRef.current.segments;
+      const sourceIntervals: { start: number; end: number; duration: number }[] = [];
+      for (const r of valid) {
+        const mStart = mapOutputTimeToSource(curSegs, r.start);
+        const mEnd = mapOutputTimeToSource(curSegs, Math.max(r.start + 0.02, r.end - 0.001));
+        if (mStart && mEnd && mEnd.sourceTime > mStart.sourceTime + 0.02) {
+          sourceIntervals.push({
+            start: mStart.sourceTime,
+            end: mEnd.sourceTime,
+            duration: mEnd.sourceTime - mStart.sourceTime,
+          });
+        }
+      }
+      if (sourceIntervals.length === 0) return 0;
+
+      commitProject((prev) => ({
+        ...prev,
+        segments: removeSilencesFromSegments(prev.segments, sourceIntervals, 0.02, () =>
+          nextUid('seg')
+        ),
+      }));
+      return sourceIntervals.length;
+    },
+    [commitProject]
+  );
+
   return {
     project,
+    getLatestProject,
+    addCustomZoomClip,
+    addCustomScreen3DClip,
+    addCustomMask,
+    addCustomHtmlMotion,
+    splitAtOutputTime,
+    removeClipsByIds,
+    updateClipById,
+    cutOutputRanges,
     setProject,
     commitProject,
     canUndo: undoStack.length > 0,

@@ -1489,3 +1489,101 @@ html.transparent-window #root {
   font-size: 10.5px;
   font-weight: 600;
 }
+
+/* Resizable Workspace Splitters */
+.pane-splitter-v {
+  position: relative;
+  width: 5px;
+  cursor: col-resize;
+  background: transparent;
+  z-index: 6;
+}
+.pane-splitter-v::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--hairline);
+  transition: background var(--motion-micro), width var(--motion-micro), left var(--motion-micro);
+}
+.pane-splitter-v:hover::after,
+.pane-splitter-v:active::after {
+  left: 1px;
+  width: 3px;
+  background: var(--accent);
+}
+
+.pane-splitter-h {
+  position: relative;
+  height: 5px;
+  cursor: row-resize;
+  background: transparent;
+  z-index: 6;
+}
+.pane-splitter-h::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+  background: var(--hairline);
+  transition: background var(--motion-micro), height var(--motion-micro), top var(--motion-micro);
+}
+.pane-splitter-h:hover::after,
+.pane-splitter-h:active::after {
+  top: 1px;
+  height: 3px;
+  background: var(--accent);
+}
+
+.ai-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+.ai-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.ai-step-jump {
+  border: none;
+  background: var(--control-well);
+  color: var(--accent);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.ai-step-jump:hover {
+  background: var(--hover-wash);
+}
+.ai-quick-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.ai-quick-chip {
+  border: 1px solid var(--hairline);
+  background: var(--panel-raised);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color var(--motion-micro), color var(--motion-micro);
+}
+.ai-quick-chip:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}

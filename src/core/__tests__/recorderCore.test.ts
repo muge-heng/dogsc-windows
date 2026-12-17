@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type { PointerEventRecord, RecordingSegment } from '../types';
+import { DOGSC_TOOLS, getSpecialistGuide } from '../../engine/aiAssistant';
 import { planAutoZoomClips } from '../autoZoomPlanner';
 import {
   ZOOM_BEZIER_PRESETS,
@@ -9,6 +11,8 @@ import {
 import { createDemoProject } from '../demoProject';
 import {
   computeDynamicTiltDelta,
+  computeZoomViewportTransform,
+  evaluateAutomaticCameraFocus,
   evaluateCursorAtOutputTime,
   evaluateScreen3DAtTime,
   evaluateZoomAtTime,
@@ -52,8 +56,8 @@ describe('RecorderCore ported math & assertions', () => {
     expect(evaluateSpringEase(0.35)).toBeGreaterThan(0.5);
   });
 
-  it('interpolates zoom scale logarithmically', () => {
-    expect(interpolateZoomScale(1, 4, 0.5)).toBeCloseTo(2, 5);
+  it('interpolates zoom scale linearly matching upstream ZoomInterpolator', () => {
+    expect(interpolateZoomScale(1, 4, 0.5)).toBeCloseTo(2.5, 5);
     expect(interpolateZoomScale(1, 2, 0)).toBeCloseTo(1, 5);
     expect(interpolateZoomScale(1, 2, 1)).toBeCloseTo(2, 5);
   });
@@ -228,5 +232,53 @@ describe('RecorderCore ported math & assertions', () => {
     const aligned = alignAndSplitLongSubtitles(cues, 18, () => `al-${seq++}`);
     expect(aligned.length).toBeGreaterThan(cues.length);
     expect(aligned.every((c) => c.primaryText.length <= 18)).toBe(true);
+  });
+
+  it('upstream 120Hz automatic camera deadzone prevents jitter on small cursor tremor', () => {
+    const segs: RecordingSegment[] = [
+      { id: 's1', sourceId: 'primary', label: '1', sourceStart: 0, sourceDuration: 10, playbackRate: 1 },
+    ];
+    const events: PointerEventRecord[] = [
+      { time: 1.0, location: { x: 0.5, y: 0.5 }, kind: 'leftClick' },
+      { time: 1.8, location: { x: 0.53, y: 0.48 }, kind: 'move' },
+      { time: 2.2, location: { x: 0.47, y: 0.52 }, kind: 'move' },
+      { time: 2.6, location: { x: 0.52, y: 0.51 }, kind: 'move' },
+      { time: 3.5, location: { x: 0.88, y: 0.82 }, kind: 'move' },
+      { time: 5.0, location: { x: 0.88, y: 0.82 }, kind: 'move' },
+    ];
+    const clip = {
+      id: 'z-auto-1',
+      startTime: 0.8,
+      endTime: 5.0,
+      scale: 1.6,
+      focus: { x: 0.5, y: 0.5 },
+      origin: 'automatic' as const,
+      paceMode: 'hold' as const,
+      easing: 'spring' as const,
+      enterDuration: 0.7,
+      exitDuration: 0.7,
+    };
+    const duringTremor = evaluateAutomaticCameraFocus(clip, 2.5, segs, events);
+    expect(Math.abs(duringTremor.x - 0.5)).toBeLessThan(0.001);
+    expect(Math.abs(duringTremor.y - 0.5)).toBeLessThan(0.001);
+
+    const afterDeparture = evaluateAutomaticCameraFocus(clip, 4.8, segs, events);
+    // At zoom=1.6, restAreaHalfSpan = 0.5/1.6 * (1 - 2*0.22) = 0.175 -> target (0.85 - 0.175 = 0.675)
+    expect(afterDeparture.x).toBeGreaterThan(0.70);
+    expect(afterDeparture.y).toBeGreaterThan(0.65);
+  });
+
+  it('upstream ZoomViewportTransform clamps edge targets without exposing black borders', () => {
+    const xform = computeZoomViewportTransform(1.8, { x: 0.02, y: 0.98 }, 1);
+    const maxOffset = (1.8 - 1) / 2;
+    expect(Math.abs(xform.translation.x)).toBeLessThanOrEqual(maxOffset + 1e-9);
+    expect(Math.abs(xform.translation.y)).toBeLessThanOrEqual(maxOffset + 1e-9);
+  });
+
+  it('exposes full 21-tool upstream DogSC AI catalog and specialist guides', () => {
+    expect(DOGSC_TOOLS.length).toBeGreaterThanOrEqual(21);
+    expect(getSpecialistGuide('口播剪辑').source).toBe('Skill-SpeechCut.md');
+    expect(getSpecialistGuide('字幕').source).toBe('Skill-Subtitles.md');
+    expect(getSpecialistGuide('动效包装').source).toBe('Skill-MotionPackaging.md');
   });
 });

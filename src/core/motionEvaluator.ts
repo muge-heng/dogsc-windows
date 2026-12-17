@@ -1,8 +1,11 @@
-// Ported faithfully from upstream laogou717/dogsc:
-// Sources/RecorderCore/ScreenMotion.swift, ZoomAnimation.swift, PointerTrack.swift
+// Ported 1:1 from upstream laogou717/dogsc:
+// Sources/RecorderCore/ProjectPointerTrack.swift (120Hz spring camera focus + deadzone rest area + cursor spring)
+// Sources/RecorderCore/ZoomAnimation.swift (ZoomInterpolator + ZoomViewportTransform)
+// Sources/RecorderCore/ScreenMotion.swift (ScreenMotionClip.dynamicTiltDelta)
 
 import {
   SLOW_PUSH_CURVE,
+  UPSTREAM_MOTION_DEFAULTS,
   clamp01,
   evaluateBezierY,
   evaluateZoomEasing,
@@ -23,6 +26,10 @@ import type {
 export interface EvaluatedCameraFrame {
   zoomScale: number;
   zoomFocus: NormalizedPoint;
+  /** Framing progress 0..1 matching upstream ZoomSample.framingProgress */
+  zoomFramingProgress: number;
+  /** Safe clamped viewport translation in normalized card coordinates (ZoomViewportTransform) */
+  zoomTranslation: NormalizedPoint;
   screen3D: ScreenMotionState;
   openingScale: number;
   openingOffsetX: number;
@@ -36,6 +43,287 @@ export interface EvaluatedCursorState {
   assetId: CursorAssetID;
   clickRippleProgress: number | null; // 0..1 when click ripple is active
   clickKind: 'leftClick' | 'rightClick' | null;
+}
+
+const ADJACENCY_TOLERANCE = 1 / 120;
+const FRAMING_TARGET_INSET = 0.3;
+const REST_AREA_INSET_RATIO = 0.22;
+const SPRING_SAMPLE_INTERVAL = 1 / 120;
+
+interface TimedFocusSample {
+  time: number;
+  focus: NormalizedPoint;
+}
+
+// Bounded LRU cache (8 entries) for 120Hz automatic camera focus spring trajectories
+const autoCameraCache = new Map<string, TimedFocusSample[]>();
+const cursorSpringCache = new Map<string, TimedFocusSample[]>();
+
+function setLru<T>(cache: Map<string, T>, key: string, value: T, maxSize = 8) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxSize) {
+    const firstKey = cache.keys().next().value;
+    if (firstKey !== undefined) cache.delete(firstKey);
+    else break;
+  }
+}
+
+function constrainPoint(pt: NormalizedPoint, inset: number): NormalizedPoint {
+  const safe = Math.min(Math.max(inset, 0), 0.5);
+  return {
+    x: Math.min(Math.max(pt.x, safe), 1 - safe),
+    y: Math.min(Math.max(pt.y, safe), 1 - safe),
+  };
+}
+
+/**
+ * Raw linear interpolation over recorded pointer events (matches ProjectPointerTrack.interpolatedRawPosition).
+ */
+function interpolatedRawPointer(
+  time: number,
+  events: PointerEventRecord[]
+): NormalizedPoint | null {
+  if (events.length === 0) return null;
+  if (time <= events[0].time) return events[0].location;
+  const last = events[events.length - 1];
+  if (time >= last.time) return last.location;
+
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (events[mid].time <= time) lo = mid + 1;
+    else hi = mid;
+  }
+  const upperIdx = Math.min(lo, events.length - 1);
+  const lowerIdx = Math.max(upperIdx - 1, 0);
+  const a = events[lowerIdx];
+  const b = events[upperIdx];
+  const dur = Math.max(b.time - a.time, 1e-9);
+  const p = clamp01((time - a.time) / dur);
+  return {
+    x: a.location.x + (b.location.x - a.location.x) * p,
+    y: a.location.y + (b.location.y - a.location.y) * p,
+  };
+}
+
+function interpolateTimedSamples(
+  time: number,
+  samples: TimedFocusSample[],
+  fallback: NormalizedPoint
+): NormalizedPoint {
+  if (samples.length === 0) return fallback;
+  if (time <= samples[0].time) return samples[0].focus;
+  const last = samples[samples.length - 1];
+  if (time >= last.time) return last.focus;
+
+  let lo = 0;
+  let hi = samples.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].time <= time) lo = mid + 1;
+    else hi = mid;
+  }
+  const upperIdx = Math.min(lo, samples.length - 1);
+  const lowerIdx = Math.max(upperIdx - 1, 0);
+  const a = samples[lowerIdx];
+  const b = samples[upperIdx];
+  const dur = Math.max(b.time - a.time, 1e-9);
+  const p = clamp01((time - a.time) / dur);
+  return {
+    x: a.focus.x + (b.focus.x - a.focus.x) * p,
+    y: a.focus.y + (b.focus.y - a.focus.y) * p,
+  };
+}
+
+/**
+ * 120Hz damped spring smoothing for cursor movement
+ * (matches upstream MotionStyle: cursorSpringMass=2.8, stiffness=450, damping=66).
+ */
+function getSmoothedCursorSamples(
+  segKey: string,
+  startTime: number,
+  endTime: number,
+  events: PointerEventRecord[]
+): TimedFocusSample[] {
+  const cached = cursorSpringCache.get(segKey);
+  if (cached) return cached;
+
+  const first = interpolatedRawPointer(startTime, events) ?? events[0]?.location ?? { x: 0.5, y: 0.5 };
+  const mass = UPSTREAM_MOTION_DEFAULTS.cursorSpringMass;
+  const stiffness = UPSTREAM_MOTION_DEFAULTS.cursorSpringStiffness;
+  const damping = UPSTREAM_MOTION_DEFAULTS.cursorSpringDamping;
+
+  let posX = first.x;
+  let posY = first.y;
+  let velX = 0;
+  let velY = 0;
+  let t = startTime;
+  const result: TimedFocusSample[] = [{ time: t, focus: { x: posX, y: posY } }];
+
+  while (t < endTime) {
+    const nextT = Math.min(t + SPRING_SAMPLE_INTERVAL, endTime);
+    const dt = nextT - t;
+    if (dt <= 0) break;
+    const raw = interpolatedRawPointer(nextT, events);
+    const targetX = raw ? raw.x : posX;
+    const targetY = raw ? raw.y : posY;
+
+    const accX = (stiffness * (targetX - posX) - damping * velX) / mass;
+    const accY = (stiffness * (targetY - posY) - damping * velY) / mass;
+    velX += accX * dt;
+    velY += accY * dt;
+    posX = clamp01(posX + velX * dt);
+    posY = clamp01(posY + velY * dt);
+    t = nextT;
+    result.push({ time: t, focus: { x: posX, y: posY } });
+  }
+
+  setLru(cursorSpringCache, segKey, result, 8);
+  return result;
+}
+
+/**
+ * Exact 1:1 port of upstream ProjectPointerTrack.makeAutomaticCameraFocusSamples:
+ * - Runs a 120Hz 2nd-order damped spring (mass=2.4, stiffness=210, damping=42).
+ * - Uses a central rest-area deadzone (restAreaInsetRatio = 0.22):
+ *   moving the mouse inside the rest box keeps the camera rock-solid with zero jitter.
+ * - Only updates the affected axis target when cursor truly departs the rest area,
+ *   and only after followStart = min(clip.startTime + enterDuration, clip.endTime).
+ */
+export function evaluateAutomaticCameraFocus(
+  clip: ZoomAnimationClip,
+  outputTime: number,
+  segments: RecordingSegment[],
+  pointerEvents: PointerEventRecord[]
+): NormalizedPoint {
+  const baseFocus = constrainPoint(clip.focus, 0);
+  if (clip.origin !== 'automatic' || !Number.isFinite(outputTime) || clip.endTime <= clip.startTime) {
+    return baseFocus;
+  }
+
+  const mappedSegments = mapPointerEventsBySegment(segments, pointerEvents);
+  if (mappedSegments.length === 0) return baseFocus;
+
+  const cacheKey = `${clip.id}|${clip.startTime.toFixed(3)}|${clip.endTime.toFixed(3)}|${clip.scale.toFixed(3)}|${baseFocus.x.toFixed(4)}|${baseFocus.y.toFixed(4)}|${clip.enterDuration.toFixed(3)}|${pointerEvents.length}|${segments.length}`;
+  let samples = autoCameraCache.get(cacheKey);
+
+  if (!samples) {
+    // Resolve entry focus: anticipate the entry click inside [startTime, startTime + enterDuration]
+    const activeStartSeg = mappedSegments.find(
+      (s) => clip.startTime >= s.outputStart && clip.startTime <= s.outputEnd
+    );
+    let entryFocus = baseFocus;
+    if (activeStartSeg && activeStartSeg.events.length > 0) {
+      const entryEnd = Math.min(
+        clip.startTime + Math.min(Math.max(clip.enterDuration, 0), clip.endTime - clip.startTime),
+        activeStartSeg.outputEnd
+      );
+      const entryClick = activeStartSeg.events.find(
+        (e) =>
+          e.time >= clip.startTime &&
+          e.time <= entryEnd &&
+          (e.kind === 'leftClick' || e.kind === 'rightClick')
+      );
+      const resolved =
+        entryClick?.location ?? interpolatedRawPointer(clip.startTime, activeStartSeg.events);
+      if (resolved) entryFocus = constrainPoint(resolved, 0);
+    }
+
+    const visibleHalfSpan = 1 / (2 * Math.max(clip.scale, 1));
+    const restAreaHalfSpan = Math.max(
+      visibleHalfSpan - 2 * visibleHalfSpan * REST_AREA_INSET_RATIO,
+      0.01
+    );
+    const clipDuration = Math.max(clip.endTime - clip.startTime, 0);
+    const followStart = Math.min(
+      clip.startTime + Math.min(Math.max(clip.enterDuration, 0), clipDuration),
+      clip.endTime
+    );
+
+    const mass = UPSTREAM_MOTION_DEFAULTS.screenSpringMass;
+    const stiffness = UPSTREAM_MOTION_DEFAULTS.screenSpringStiffness;
+    const damping = UPSTREAM_MOTION_DEFAULTS.screenSpringDamping;
+
+    let posX = entryFocus.x;
+    let posY = entryFocus.y;
+    let targetX = entryFocus.x;
+    let targetY = entryFocus.y;
+    let velX = 0;
+    let velY = 0;
+    let sampleTime = clip.startTime;
+
+    samples = [{ time: sampleTime, focus: { x: posX, y: posY } }];
+
+    while (sampleTime < clip.endTime) {
+      const seg = mappedSegments.find(
+        (s) => sampleTime >= s.outputStart - 1e-4 && sampleTime < s.outputEnd
+      );
+      const segEnd = seg ? seg.outputEnd : clip.endTime;
+      const nextTime = Math.min(sampleTime + SPRING_SAMPLE_INTERVAL, clip.endTime, segEnd);
+      if (nextTime <= sampleTime + 1e-9) break;
+
+      if (nextTime >= followStart && seg && seg.events.length > 0) {
+        const cursor = interpolatedRawPointer(Math.min(nextTime, seg.outputEnd - 1e-6), seg.events);
+        if (cursor) {
+          if (cursor.x < targetX - restAreaHalfSpan || cursor.x > targetX + restAreaHalfSpan) {
+            targetX = clamp01(cursor.x);
+          }
+          if (cursor.y < targetY - restAreaHalfSpan || cursor.y > targetY + restAreaHalfSpan) {
+            targetY = clamp01(cursor.y);
+          }
+        }
+      }
+
+      const dt = Math.max(nextTime - sampleTime, 0);
+      const accX = (stiffness * (targetX - posX) - damping * velX) / mass;
+      const accY = (stiffness * (targetY - posY) - damping * velY) / mass;
+      velX += accX * dt;
+      velY += accY * dt;
+      posX = clamp01(posX + velX * dt);
+      posY = clamp01(posY + velY * dt);
+      sampleTime = nextTime;
+      samples.push({ time: sampleTime, focus: { x: posX, y: posY } });
+    }
+
+    setLru(autoCameraCache, cacheKey, samples, 8);
+  }
+
+  const clampedTime = Math.min(Math.max(outputTime, clip.startTime), clip.endTime);
+  return interpolateTimedSamples(clampedTime, samples, baseFocus);
+}
+
+/**
+ * Exact 1:1 port of upstream ZoomViewportTransform.make(from:covering:).
+ * Keeps zoomed frame inside the source bounds (no black edge leak) while smoothly
+ * framing edge targets inside [0.30, 0.70] at full zoom.
+ */
+export function computeZoomViewportTransform(
+  scale: number,
+  focus: NormalizedPoint,
+  framingProgress: number
+): { scale: number; translation: NormalizedPoint } {
+  const safeScale = Math.min(Math.max(scale, 1), 6);
+  const localFocus = constrainPoint(focus, 0);
+  const destination = constrainPoint(localFocus, FRAMING_TARGET_INSET);
+  const progress = clamp01(framingProgress);
+
+  const desiredX = localFocus.x + (destination.x - localFocus.x) * progress;
+  const desiredY = localFocus.y + (destination.y - localFocus.y) * progress;
+  const scaledX = 0.5 + safeScale * (localFocus.x - 0.5);
+  const scaledY = 0.5 + safeScale * (localFocus.y - 0.5);
+
+  // Clamp translation so transformed source [0.5 - scale/2 + tx, 0.5 + scale/2 + tx]
+  // always covers [0, 1] completely (zero black border exposure on edges)
+  const maxOffset = (safeScale - 1) / 2;
+  const tx = Math.min(Math.max(desiredX - scaledX, -maxOffset), maxOffset);
+  const ty = Math.min(Math.max(desiredY - scaledY, -maxOffset), maxOffset);
+
+  return {
+    scale: safeScale,
+    translation: { x: tx, y: ty },
+  };
 }
 
 /**
@@ -77,31 +365,22 @@ export function evaluateCursorAtOutputTime(
   }
 
   const events = activeSeg.events;
+  const segKey = `${activeSeg.segmentId}|${activeSeg.outputStart.toFixed(3)}|${activeSeg.outputEnd.toFixed(3)}|${events.length}`;
+  const smoothSamples = getSmoothedCursorSamples(
+    segKey,
+    activeSeg.outputStart,
+    activeSeg.outputEnd,
+    events
+  );
+  const position = interpolateTimedSamples(outputTime, smoothSamples, events[0].location);
+
+  // Find latest event <= outputTime for assetId & idle check
   let prev = events[0];
-  let next = events[events.length - 1];
-
   for (let i = 0; i < events.length; i++) {
-    if (events[i].time <= outputTime) {
-      prev = events[i];
-    }
-    if (events[i].time >= outputTime) {
-      next = events[i];
-      break;
-    }
+    if (events[i].time <= outputTime) prev = events[i];
+    else break;
   }
 
-  let position: NormalizedPoint = prev.location;
-  if (next.time > prev.time) {
-    const t = clamp01((outputTime - prev.time) / (next.time - prev.time));
-    // Smooth cubic ease between samples for silky pointer glide
-    const smoothT = t * t * (3 - 2 * t);
-    position = {
-      x: prev.location.x + (next.location.x - prev.location.x) * smoothT,
-      y: prev.location.y + (next.location.y - prev.location.y) * smoothT,
-    };
-  }
-
-  // Idle hide check (hide cursor if static for > 2.2s)
   let visible = true;
   if (hideIdleCursor && outputTime - prev.time > 2.2) {
     visible = false;
@@ -135,59 +414,93 @@ export function evaluateCursorAtOutputTime(
 export function evaluateZoomAtTime(
   zoomClips: ZoomAnimationClip[],
   outputTime: number,
-  cursorPos: NormalizedPoint
-): { scale: number; focus: NormalizedPoint } {
-  let activeClip: ZoomAnimationClip | null = null;
-  for (const clip of zoomClips) {
+  _cursorPos: NormalizedPoint,
+  segments: RecordingSegment[] = [],
+  pointerEvents: PointerEventRecord[] = []
+): { scale: number; focus: NormalizedPoint; framingProgress: number; translation: NormalizedPoint } {
+  const ordered = [...zoomClips].sort((a, b) => a.startTime - b.startTime);
+  let activeIdx = -1;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const clip = ordered[i];
     if (outputTime >= clip.startTime && outputTime <= clip.endTime + clip.exitDuration) {
-      activeClip = clip;
+      activeIdx = i;
       break;
     }
   }
-  if (!activeClip) {
-    return { scale: 1, focus: { x: 0.5, y: 0.5 } };
+  if (activeIdx < 0) {
+    return {
+      scale: 1,
+      focus: { x: 0.5, y: 0.5 },
+      framingProgress: 0,
+      translation: { x: 0, y: 0 },
+    };
   }
 
-  const clipDur = Math.max(activeClip.endTime - activeClip.startTime, 0.05);
-  let weight = 1;
-
-  if (activeClip.paceMode === 'slowPush') {
-    if (outputTime <= activeClip.endTime) {
-      const raw = clamp01((outputTime - activeClip.startTime) / clipDur);
-      weight = evaluateBezierY(SLOW_PUSH_CURVE, raw);
-    } else if (activeClip.exitDuration > 0) {
-      const outRaw = clamp01((outputTime - activeClip.endTime) / activeClip.exitDuration);
-      weight = 1 - evaluateZoomEasing(activeClip.easing, outRaw, activeClip.customCurve);
-    } else {
-      weight = 0;
-    }
-  } else {
-    const enterEnd = activeClip.startTime + Math.min(activeClip.enterDuration, clipDur);
-    if (outputTime < enterEnd && activeClip.enterDuration > 0) {
-      const inRaw = clamp01((outputTime - activeClip.startTime) / activeClip.enterDuration);
-      weight = evaluateZoomEasing(activeClip.easing, inRaw, activeClip.customCurve);
-    } else if (outputTime > activeClip.endTime && activeClip.exitDuration > 0) {
-      const outRaw = clamp01((outputTime - activeClip.endTime) / activeClip.exitDuration);
-      weight = 1 - evaluateZoomEasing(activeClip.easing, outRaw, activeClip.customCurve);
-    } else if (outputTime > activeClip.endTime) {
-      weight = 0;
-    }
-  }
+  const clip = ordered[activeIdx];
+  const prevClip = activeIdx > 0 ? ordered[activeIdx - 1] : null;
+  const adjacentPrev =
+    prevClip && Math.abs(prevClip.endTime - clip.startTime) <= ADJACENCY_TOLERANCE
+      ? prevClip
+      : null;
 
   const targetFocus =
-    activeClip.origin === 'automatic'
-      ? {
-          x: activeClip.focus.x * 0.65 + cursorPos.x * 0.35,
-          y: activeClip.focus.y * 0.65 + cursorPos.y * 0.35,
-        }
-      : activeClip.focus;
+    clip.origin === 'automatic' && segments.length > 0 && pointerEvents.length > 0
+      ? evaluateAutomaticCameraFocus(clip, outputTime, segments, pointerEvents)
+      : constrainPoint(clip.focus, 0);
 
-  const scale = interpolateZoomScale(1, activeClip.scale, weight);
-  const focus: NormalizedPoint = {
-    x: 0.5 + (targetFocus.x - 0.5) * weight,
-    y: 0.5 + (targetFocus.y - 0.5) * weight,
+  const clipDur = Math.max(clip.endTime - clip.startTime, 0.001);
+  let zoomProgress = 1;
+
+  if (clip.paceMode === 'slowPush' && outputTime < clip.endTime) {
+    const raw = clamp01((outputTime - clip.startTime) / clipDur);
+    zoomProgress = evaluateBezierY(SLOW_PUSH_CURVE, raw);
+  } else {
+    const reqEnter =
+      adjacentPrev && clip.enterDuration <= 0.001
+        ? UPSTREAM_MOTION_DEFAULTS.defaultZoomTransitionDuration
+        : clip.enterDuration;
+    const effEnter = Math.min(reqEnter, clipDur);
+    if (effEnter > 0.001 && outputTime < clip.startTime + effEnter) {
+      const inRaw = clamp01((outputTime - clip.startTime) / effEnter);
+      zoomProgress = evaluateZoomEasing(clip.easing, inRaw, clip.customCurve);
+    } else if (outputTime <= clip.endTime) {
+      zoomProgress = 1;
+    } else if (clip.exitDuration > 0.001) {
+      const outRaw = clamp01((outputTime - clip.endTime) / clip.exitDuration);
+      zoomProgress = 1 - evaluateZoomEasing(clip.easing, outRaw, clip.customCurve);
+    } else {
+      zoomProgress = 0;
+    }
+  }
+
+  if (adjacentPrev && outputTime <= clip.endTime) {
+    const prevFocus =
+      adjacentPrev.origin === 'automatic' && segments.length > 0 && pointerEvents.length > 0
+        ? evaluateAutomaticCameraFocus(adjacentPrev, adjacentPrev.endTime, segments, pointerEvents)
+        : constrainPoint(adjacentPrev.focus, 0);
+
+    const fromXform = computeZoomViewportTransform(adjacentPrev.scale, prevFocus, 1);
+    const toXform = computeZoomViewportTransform(clip.scale, targetFocus, 1);
+    const scale = interpolateZoomScale(fromXform.scale, toXform.scale, zoomProgress);
+    const focus: NormalizedPoint = {
+      x: prevFocus.x + (targetFocus.x - prevFocus.x) * zoomProgress,
+      y: prevFocus.y + (targetFocus.y - prevFocus.y) * zoomProgress,
+    };
+    const translation: NormalizedPoint = {
+      x: fromXform.translation.x + (toXform.translation.x - fromXform.translation.x) * zoomProgress,
+      y: fromXform.translation.y + (toXform.translation.y - fromXform.translation.y) * zoomProgress,
+    };
+    return { scale, focus, framingProgress: 1, translation };
+  }
+
+  const scale = interpolateZoomScale(1, clip.scale, zoomProgress);
+  const xform = computeZoomViewportTransform(scale, targetFocus, zoomProgress);
+  return {
+    scale: xform.scale,
+    focus: targetFocus,
+    framingProgress: zoomProgress,
+    translation: xform.translation,
   };
-  return { scale, focus };
 }
 
 export function evaluateScreen3DAtTime(
@@ -264,9 +577,11 @@ export function evaluateCameraFrame(
   outputTime: number,
   cursorPos: NormalizedPoint,
   openingTransition: OpeningTransitionKind,
-  openingDuration: number
+  openingDuration: number,
+  segments: RecordingSegment[] = [],
+  pointerEvents: PointerEventRecord[] = []
 ): EvaluatedCameraFrame {
-  const zoom = evaluateZoomAtTime(zoomClips, outputTime, cursorPos);
+  const zoom = evaluateZoomAtTime(zoomClips, outputTime, cursorPos, segments, pointerEvents);
   const screen3D = evaluateScreen3DAtTime(screen3DClips, outputTime, cursorPos);
 
   let openingScale = 1;
@@ -292,6 +607,8 @@ export function evaluateCameraFrame(
   return {
     zoomScale: zoom.scale,
     zoomFocus: zoom.focus,
+    zoomFramingProgress: zoom.framingProgress,
+    zoomTranslation: zoom.translation,
     screen3D,
     openingScale,
     openingOffsetX,

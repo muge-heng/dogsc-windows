@@ -1,7 +1,19 @@
-// Ported faithfully from upstream laogou717/dogsc:
-// Sources/RecorderCore/ZoomAnimation.swift (ZoomBezierCurve & spring easing)
+// Ported 1:1 from upstream laogou717/dogsc:
+// Sources/RecorderCore/ZoomAnimation.swift (ZoomBezierCurve & ZoomInterpolator.springProgress)
+// Sources/RecorderCore/ProjectModel.swift (MotionStyle default spring constants)
 
 import type { NormalizedPoint, ZoomBezierCurveData, ZoomEasingPreset } from './types';
+
+export const UPSTREAM_MOTION_DEFAULTS = {
+  screenSpringMass: 2.4,
+  screenSpringStiffness: 210,
+  screenSpringDamping: 42,
+  cursorSpringMass: 2.8,
+  cursorSpringStiffness: 450,
+  cursorSpringDamping: 66,
+  defaultZoomTransitionDuration: 0.7,
+  defaultZoomScale: 1.6,
+} as const;
 
 export const ZOOM_BEZIER_PRESETS: Record<
   Exclude<ZoomEasingPreset, 'spring' | 'custom'>,
@@ -87,18 +99,37 @@ export function evaluateBezierY(curve: ZoomBezierCurveData, normalizedTime: numb
 }
 
 /**
- * Critically-damped smooth spring curve (no distracting overshoot on screen text)
- * matching DogSC's natural camera settle feel.
+ * Exact 1:1 port of upstream ZoomInterpolator.springProgress(_:mass:stiffness:damping:).
+ * Uses DogSC's default MotionStyle spring (mass=2.4, stiffness=210, damping=42, duration=0.72).
  */
-export function evaluateSpringEase(normalizedTime: number): number {
+export function evaluateSpringEase(
+  normalizedTime: number,
+  mass: number = UPSTREAM_MOTION_DEFAULTS.screenSpringMass,
+  stiffness: number = UPSTREAM_MOTION_DEFAULTS.screenSpringStiffness,
+  damping: number = UPSTREAM_MOTION_DEFAULTS.screenSpringDamping
+): number {
   const t = clamp01(normalizedTime);
   if (t <= 0) return 0;
   if (t >= 1) return 1;
-  // Critically damped spring response normalized so f(0)=0 and f(1)=1
-  const omega = 8.2;
-  const raw = 1 - Math.exp(-omega * t) * (1 + omega * t);
-  const end = 1 - Math.exp(-omega) * (1 + omega);
-  return clamp01(raw / end);
+
+  const safeMass = Math.max(mass, 0.01);
+  const safeStiffness = Math.max(stiffness, 0.01);
+  const safeDamping = Math.max(damping, 0.01);
+  const omega0 = Math.sqrt(safeStiffness / safeMass);
+  const zeta = Math.min(safeDamping / (2 * Math.sqrt(safeStiffness * safeMass)), 0.9999);
+  const omegaD = omega0 * Math.sqrt(Math.max(1 - zeta * zeta, 1e-12));
+  const duration = 0.72;
+
+  const response = (seconds: number) => {
+    const envelope = Math.exp(-zeta * omega0 * seconds);
+    const oscillation =
+      Math.cos(omegaD * seconds) + ((zeta * omega0) / omegaD) * Math.sin(omegaD * seconds);
+    return 1 - envelope * oscillation;
+  };
+
+  const denom = response(duration);
+  if (Math.abs(denom) < 1e-9) return t;
+  return clamp01(response(t * duration) / denom);
 }
 
 export function evaluateZoomEasing(
@@ -121,11 +152,9 @@ export function evaluateZoomEasing(
 }
 
 /**
- * Logarithmic zoom interpolation (perceptually uniform scale speed, matching upstream).
+ * Linear interpolation matching upstream ZoomInterpolator.interpolate(_:_:_:).
  */
 export function interpolateZoomScale(fromScale: number, toScale: number, progress: number): number {
-  const a = Math.max(fromScale, 0.1);
-  const b = Math.max(toScale, 0.1);
   const p = clamp01(progress);
-  return Math.exp(Math.log(a) + (Math.log(b) - Math.log(a)) * p);
+  return fromScale + (toScale - fromScale) * p;
 }

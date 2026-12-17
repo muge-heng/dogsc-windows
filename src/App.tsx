@@ -43,6 +43,57 @@ export const App: React.FC = () => {
   const [showExport, setShowExport] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
+  // Resizable workspace panes (persisted in localStorage)
+  const [leftWidth, setLeftWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('dogsc_layout_left_w'));
+    return Number.isFinite(saved) && saved >= 220 && saved <= 560 ? saved : 280;
+  });
+  const [rightWidth, setRightWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('dogsc_layout_right_w'));
+    return Number.isFinite(saved) && saved >= 230 && saved <= 460 ? saved : 292;
+  });
+  const [timelineHeight, setTimelineHeight] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('dogsc_layout_tl_h'));
+    return Number.isFinite(saved) && saved >= 160 && saved <= 440 ? saved : 236;
+  });
+  const resizeDragRef = useRef<{
+    pane: 'left' | 'right' | 'timeline';
+    startPos: number;
+    startSize: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      if (drag.pane === 'left') {
+        const next = Math.round(Math.max(220, Math.min(560, drag.startSize + (e.clientX - drag.startPos))));
+        setLeftWidth(next);
+        localStorage.setItem('dogsc_layout_left_w', String(next));
+      } else if (drag.pane === 'right') {
+        const next = Math.round(Math.max(230, Math.min(460, drag.startSize - (e.clientX - drag.startPos))));
+        setRightWidth(next);
+        localStorage.setItem('dogsc_layout_right_w', String(next));
+      } else if (drag.pane === 'timeline') {
+        const next = Math.round(Math.max(160, Math.min(440, drag.startSize - (e.clientY - drag.startPos))));
+        setTimelineHeight(next);
+        localStorage.setItem('dogsc_layout_tl_h', String(next));
+      }
+    };
+    const onUp = () => {
+      if (resizeDragRef.current) {
+        resizeDragRef.current = null;
+        document.body.style.cursor = '';
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
   const [previewFps, setPreviewFps] = useState(30);
   const [isThrottled, setIsThrottled] = useState(false);
   const [resourceStats, setResourceStats] = useState<SystemResourceStats>({
@@ -305,7 +356,10 @@ export const App: React.FC = () => {
   }, [store, showShortcuts, showPerformance, showExport]);
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      style={{ gridTemplateRows: `46px minmax(0, 1fr) 5px ${timelineHeight}px` }}
+    >
       <TopBar
         store={store}
         onOpenPerformance={() => setShowPerformance(true)}
@@ -313,8 +367,26 @@ export const App: React.FC = () => {
         onOpenShortcuts={() => setShowShortcuts(true)}
       />
 
-      <main className="workspace-body">
+      <main
+        className="workspace-body"
+        style={{
+          gridTemplateColumns: `${leftWidth}px 5px minmax(260px, 1fr) 5px ${rightWidth}px`,
+        }}
+      >
         <LeftSidebar store={store} />
+        <div
+          className="pane-splitter-v"
+          title="拖拽调节左侧栏与视频预览区域宽度（双击恢复默认）"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            resizeDragRef.current = { pane: 'left', startPos: e.clientX, startSize: leftWidth };
+            document.body.style.cursor = 'col-resize';
+          }}
+          onDoubleClick={() => {
+            setLeftWidth(280);
+            localStorage.setItem('dogsc_layout_left_w', '280');
+          }}
+        />
         <PreviewStage
           store={store}
           videoRef={videoRef}
@@ -324,8 +396,39 @@ export const App: React.FC = () => {
           resourceStats={resourceStats}
           onFpsSample={handleFpsSample}
         />
+        <div
+          className="pane-splitter-v"
+          title="拖拽调节右侧检查器与视频预览区域宽度（双击恢复默认）"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            resizeDragRef.current = { pane: 'right', startPos: e.clientX, startSize: rightWidth };
+            document.body.style.cursor = 'col-resize';
+          }}
+          onDoubleClick={() => {
+            setRightWidth(292);
+            localStorage.setItem('dogsc_layout_right_w', '292');
+          }}
+        />
         <RightInspector store={store} />
       </main>
+
+      <div
+        className="pane-splitter-h"
+        title="拖拽调节时间轴与视频预览区域高度（双击恢复默认）"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          resizeDragRef.current = {
+            pane: 'timeline',
+            startPos: e.clientY,
+            startSize: timelineHeight,
+          };
+          document.body.style.cursor = 'row-resize';
+        }}
+        onDoubleClick={() => {
+          setTimelineHeight(236);
+          localStorage.setItem('dogsc_layout_tl_h', '236');
+        }}
+      />
 
       <TimelinePanel store={store} />
 

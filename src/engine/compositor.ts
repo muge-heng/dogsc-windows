@@ -33,6 +33,27 @@ function getBeautyCanvas(size: number): HTMLCanvasElement | null {
   return beautyCanvas;
 }
 
+// Persistent last-decoded video frame cache to eliminate seek-frame flicker / SVG flash
+let lastGoodVideoCanvas: HTMLCanvasElement | null = null;
+let lastGoodVideoKey = '';
+
+function captureLastGoodVideoFrame(video: HTMLVideoElement, key: string): void {
+  if (typeof document === 'undefined' || video.videoWidth <= 0 || video.videoHeight <= 0) return;
+  if (!lastGoodVideoCanvas) lastGoodVideoCanvas = document.createElement('canvas');
+  if (
+    lastGoodVideoCanvas.width !== video.videoWidth ||
+    lastGoodVideoCanvas.height !== video.videoHeight
+  ) {
+    lastGoodVideoCanvas.width = video.videoWidth;
+    lastGoodVideoCanvas.height = video.videoHeight;
+  }
+  const lctx = lastGoodVideoCanvas.getContext('2d');
+  if (lctx) {
+    lctx.drawImage(video, 0, 0, video.videoWidth, video.videoHeight);
+    lastGoodVideoKey = key;
+  }
+}
+
 // Reusable offscreen buffer for true trapezoidal 3D perspective slice projection
 let offscreenCardCanvas: HTMLCanvasElement | null = null;
 
@@ -441,6 +462,45 @@ function drawCursorAndRipple(
  * scaling z = 1 / (1 - x_norm * sin(yaw) * perspective) so the near edge genuinely grows
  * larger and the far edge shrinks with authentic 3D trapezoidal perspective.
  */
+function computePerspectiveQuad(
+  cardX: number,
+  cardY: number,
+  cardW: number,
+  cardH: number,
+  yawRad: number,
+  pitchRad: number,
+  perspective: number
+) {
+  const pFactor = Math.max(0.2, Math.min(1.2, perspective)) * 0.42;
+  const cosYaw = Math.max(0.55, Math.cos(yawRad));
+  const sinYaw = Math.sin(yawRad);
+  const sinPitch = Math.sin(pitchRad);
+  const cosPitch = Math.max(0.76, Math.cos(pitchRad));
+  const projW = cardW * cosYaw;
+  const startX = cardX + (cardW - projW) / 2;
+
+  const evalEdge = (u: number) => {
+    const depthScale = 1 / Math.max(0.65, 1 - u * sinYaw * pFactor * 1.85);
+    const h = cardH * depthScale * cosPitch;
+    const y = cardY + (cardH - h) / 2 + u * sinPitch * cardH * 0.14;
+    return { yTop: y, yBot: y + h };
+  };
+  const left = evalEdge(-0.5);
+  const right = evalEdge(0.5);
+  return {
+    startX,
+    projW,
+    pFactor,
+    sinYaw,
+    sinPitch,
+    cosPitch,
+    tl: { x: startX, y: left.yTop },
+    tr: { x: startX + projW, y: right.yTop },
+    br: { x: startX + projW, y: right.yBot },
+    bl: { x: startX, y: left.yBot },
+  };
+}
+
 function drawPerspectiveCard(
   ctx: CanvasRenderingContext2D,
   cardSurface: HTMLCanvasElement,
@@ -452,35 +512,34 @@ function drawPerspectiveCard(
   pitchRad: number,
   perspective: number
 ) {
-  const slices = 36;
+  const slices = 48;
   const srcSliceW = cardSurface.width / slices;
-  const pFactor = Math.max(0.2, Math.min(1.2, perspective)) * 0.42;
-  const cosYaw = Math.max(0.55, Math.cos(yawRad));
-  const sinYaw = Math.sin(yawRad);
-  const sinPitch = Math.sin(pitchRad);
-  const projW = cardW * cosYaw;
-  const startX = cardX + (cardW - projW) / 2;
-  const dstSliceW = projW / slices;
+  const q = computePerspectiveQuad(cardX, cardY, cardW, cardH, yawRad, pitchRad, perspective);
+  const dstSliceW = q.projW / slices;
 
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   for (let i = 0; i < slices; i++) {
-    const u0 = (i + 0.5) / slices - 0.5; // -0.5 .. 0.5
-    const depthScale = 1 / Math.max(0.65, 1 - u0 * sinYaw * pFactor * 1.85);
-    const sliceH = cardH * depthScale * Math.max(0.76, Math.cos(pitchRad));
-    const sliceY = cardY + (cardH - sliceH) / 2 + u0 * sinPitch * cardH * 0.14;
-    const sliceX = startX + i * dstSliceW;
+    const u0 = (i + 0.5) / slices - 0.5;
+    const depthScale = 1 / Math.max(0.65, 1 - u0 * q.sinYaw * q.pFactor * 1.85);
+    const sliceH = cardH * depthScale * q.cosPitch;
+    const sliceY = cardY + (cardH - sliceH) / 2 + u0 * q.sinPitch * cardH * 0.14;
+    const sliceX = q.startX + i * dstSliceW;
 
     ctx.drawImage(
       cardSurface,
       i * srcSliceW,
       0,
-      srcSliceW + 0.8,
+      Math.min(srcSliceW + 0.8, cardSurface.width - i * srcSliceW),
       cardSurface.height,
       sliceX,
       sliceY,
-      dstSliceW + 0.8,
+      dstSliceW + 0.9,
       sliceH
     );
   }
+  ctx.restore();
 }
 
 export function renderCompositeFrame(
@@ -509,7 +568,9 @@ export function renderCompositeFrame(
     outputTime,
     cursorState.position,
     appearance.openingTransition,
-    appearance.openingDuration
+    appearance.openingDuration,
+    project.segments,
+    project.pointerEvents
   );
 
   // Sample previous frame (~16ms earlier) to compute real camera motion velocity for motion blur
@@ -519,7 +580,9 @@ export function renderCompositeFrame(
     Math.max(0, outputTime - 0.016),
     cursorState.position,
     appearance.openingTransition,
-    appearance.openingDuration
+    appearance.openingDuration,
+    project.segments,
+    project.pointerEvents
   );
   const scaleVel = Math.abs(camera.zoomScale - prevCamera.zoomScale) * 60;
   const panVelX = (camera.zoomFocus.x - prevCamera.zoomFocus.x) * 60;
@@ -561,8 +624,8 @@ export function renderCompositeFrame(
   const rollRad = (camera.screen3D.rotationZ * Math.PI) / 180;
   const useTruePerspective = Math.abs(yawDeg) > 0.6 || Math.abs(pitchDeg) > 0.6;
 
-  const anchorX = cardX + contentW * camera.zoomFocus.x;
-  const anchorY = cardY + chromeH + contentH * camera.zoomFocus.y;
+  const cardCenterX = cardX + cardW / 2;
+  const cardCenterY = cardY + cardH / 2;
   const scaledRadius = (appearance.cornerRadius / 1080) * height;
 
   const renderCardInterior = (
@@ -589,15 +652,34 @@ export function renderCompositeFrame(
 
     const segCrop = mapped?.segment.crop;
     const drawSourceVideo = () => {
-      if (videoElement && videoElement.readyState >= 2 && !project.isDemoMode) {
-        if (segCrop && videoElement.videoWidth > 0 && videoElement.videoHeight > 0) {
-          const sx = Math.max(0, segCrop.x) * videoElement.videoWidth;
-          const sy = Math.max(0, segCrop.y) * videoElement.videoHeight;
-          const sw = Math.max(0.05, Math.min(1 - segCrop.x, segCrop.width)) * videoElement.videoWidth;
-          const sh = Math.max(0.05, Math.min(1 - segCrop.y, segCrop.height)) * videoElement.videoHeight;
-          targetCtx.drawImage(videoElement, sx, sy, sw, sh, contentX, contentY, contentW, contentH);
+      const hasRealSource = !project.isDemoMode && Boolean(project.sourceVideoUrl);
+      if (hasRealSource) {
+        const videoKey = project.sourceVideoUrl || '';
+        const drawMediaFrame = (
+          media: HTMLVideoElement | HTMLCanvasElement,
+          mw: number,
+          mh: number
+        ) => {
+          if (segCrop && mw > 0 && mh > 0) {
+            const sx = Math.max(0, segCrop.x) * mw;
+            const sy = Math.max(0, segCrop.y) * mh;
+            const sw = Math.max(0.05, Math.min(1 - segCrop.x, segCrop.width)) * mw;
+            const sh = Math.max(0.05, Math.min(1 - segCrop.y, segCrop.height)) * mh;
+            targetCtx.drawImage(media, sx, sy, sw, sh, contentX, contentY, contentW, contentH);
+          } else {
+            targetCtx.drawImage(media, contentX, contentY, contentW, contentH);
+          }
+        };
+
+        if (videoElement && videoElement.readyState >= 2 && videoElement.videoWidth > 0) {
+          captureLastGoodVideoFrame(videoElement, videoKey);
+          drawMediaFrame(videoElement, videoElement.videoWidth, videoElement.videoHeight);
+        } else if (lastGoodVideoCanvas && lastGoodVideoKey === videoKey) {
+          // Hold last valid decoded frame seamlessly during seek — zero flicker!
+          drawMediaFrame(lastGoodVideoCanvas, lastGoodVideoCanvas.width, lastGoodVideoCanvas.height);
         } else {
-          targetCtx.drawImage(videoElement, contentX, contentY, contentW, contentH);
+          targetCtx.fillStyle = '#0F1012';
+          targetCtx.fillRect(contentX, contentY, contentW, contentH);
         }
       } else {
         drawDemoDesktopContent(targetCtx, contentX, contentY, contentW, contentH, sourceTime);
@@ -675,25 +757,50 @@ export function renderCompositeFrame(
   ctx.save();
   ctx.globalAlpha = camera.openingOpacity;
 
-  ctx.translate(width / 2 + camera.openingOffsetX, height / 2);
+  ctx.translate(
+    width / 2 + camera.openingOffsetX + camera.zoomTranslation.x * contentW,
+    height / 2 + camera.zoomTranslation.y * contentH
+  );
   ctx.rotate(rollRad);
   ctx.scale(totalScale, totalScale);
-  ctx.translate(-anchorX, -anchorY);
+  ctx.translate(-cardCenterX, -cardCenterY);
 
-  // Drop shadow behind screen card
-  ctx.save();
+  // Drop shadow behind screen card (perspective-matched trapezoid when 3D tilted; zero black box leak)
   if (appearance.shadowStrength > 0) {
+    ctx.save();
     const s = appearance.shadowStrength / 100;
-    ctx.shadowColor = `rgba(0, 0, 0, ${(0.48 * s).toFixed(3)})`;
-    ctx.shadowBlur = Math.max(8, height * 0.05 * s * blurRadiusFactor);
-    ctx.shadowOffsetY = height * 0.018 * s;
+    ctx.shadowColor = `rgba(0, 0, 0, ${(0.46 * s).toFixed(3)})`;
+    ctx.shadowBlur = Math.max(8, height * 0.048 * s * blurRadiusFactor);
+    ctx.shadowOffsetY = height * 0.016 * s;
+
+    if (useTruePerspective) {
+      const q = computePerspectiveQuad(
+        cardX,
+        cardY,
+        cardW,
+        cardH,
+        yawRad,
+        pitchRad,
+        camera.screen3D.perspective
+      );
+      // Inset strictly inside the projected trapezoid so the caster is 100% hidden behind the card
+      const insetX = Math.max(5, Math.min(cardW * 0.025, scaledRadius * 0.65));
+      const insetY = Math.max(5, Math.min(cardH * 0.025, scaledRadius * 0.65));
+      ctx.beginPath();
+      ctx.moveTo(q.tl.x + insetX, q.tl.y + insetY);
+      ctx.lineTo(q.tr.x - insetX, q.tr.y + insetY);
+      ctx.lineTo(q.br.x - insetX, q.br.y - insetY);
+      ctx.lineTo(q.bl.x + insetX, q.bl.y - insetY);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(18, 18, 18, 0.96)';
+      ctx.fill();
+    } else {
+      drawRoundedRectPath(ctx, cardX + 1, cardY + 1, cardW - 2, cardH - 2, scaledRadius);
+      ctx.fillStyle = 'rgba(18, 18, 18, 0.96)';
+      ctx.fill();
+    }
+    ctx.restore();
   }
-  const shadowW = useTruePerspective ? cardW * Math.max(0.58, Math.cos(yawRad)) : cardW;
-  const shadowX = cardX + (cardW - shadowW) / 2;
-  drawRoundedRectPath(ctx, shadowX, cardY, shadowW, cardH, scaledRadius);
-  ctx.fillStyle = '#141413';
-  ctx.fill();
-  ctx.restore();
 
   // Velocity-driven directional motion blur echo passes during rapid zoom / 3D pans
   if (offscreen && motionSpeed > 0.32 && blurRadiusFactor > 0.2) {
