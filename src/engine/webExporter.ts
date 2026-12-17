@@ -9,16 +9,6 @@ import { getTotalOutputDuration, mapOutputTimeToSource } from '../core/timelineM
 import type { ExportRequest, PerformanceConfig, ProjectState } from '../core/types';
 import { getAspectDimensions, renderCompositeFrame } from './compositor';
 
-function uint8ToBase64(bytes: Uint8ClampedArray): string {
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode.apply(null, Array.from(slice));
-  }
-  return btoa(binary);
-}
-
 async function seekVideoExact(video: HTMLVideoElement | null, targetTime: number): Promise<void> {
   if (!video || !video.src || video.readyState < 1) return;
   const clamped = Math.max(
@@ -117,7 +107,7 @@ export async function exportProject(
       });
 
       const imgData = ctx.getImageData(0, 0, evenW, evenH);
-      await pushExportFrame(uint8ToBase64(imgData.data));
+      await pushExportFrame(imgData.data);
 
       if (f % 4 === 0 || f === totalFrames - 1) {
         const pct = Math.min(96, Math.round(((f + 1) / totalFrames) * 92 + 3));

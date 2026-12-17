@@ -5,7 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
@@ -63,17 +68,16 @@ pub struct RecentRecordingItem {
 
 #[cfg(target_os = "windows")]
 struct WgcPipeFlags {
-    ffmpeg_stdin: ChildStdin,
-    crop: Option<(u32, u32, u32, u32)>, // (start_x, start_y, end_x, end_y)
-    min_frame_interval: Duration,
+    latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+    expected_bytes: usize,
+    crop: Option<(u32, u32, u32, u32)>,
 }
 
 #[cfg(target_os = "windows")]
 struct WgcPipeHandler {
-    stdin: Option<ChildStdin>,
+    latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+    expected_bytes: usize,
     crop: Option<(u32, u32, u32, u32)>,
-    min_frame_interval: Duration,
-    last_written: Option<Instant>,
     scratch: Vec<u8>,
 }
 
@@ -84,27 +88,18 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for WgcPipeHandler {
 
     fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
-            stdin: Some(ctx.flags.ffmpeg_stdin),
+            latest_frame: ctx.flags.latest_frame,
+            expected_bytes: ctx.flags.expected_bytes,
             crop: ctx.flags.crop,
-            min_frame_interval: ctx.flags.min_frame_interval,
-            last_written: None,
-            scratch: Vec::with_capacity(1920 * 1080 * 4),
+            scratch: Vec::with_capacity(ctx.flags.expected_bytes),
         })
     }
 
     fn on_frame_arrived(
         &mut self,
         frame: &mut windows_capture::frame::Frame,
-        capture_control: windows_capture::graphics_capture_api::InternalCaptureControl,
+        _capture_control: windows_capture::graphics_capture_api::InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let now = Instant::now();
-        if let Some(last) = self.last_written {
-            if now.duration_since(last) < self.min_frame_interval {
-                return Ok(());
-            }
-        }
-        self.last_written = Some(now);
-
         let fb = if let Some((sx, sy, ex, ey)) = self.crop {
             frame.buffer_crop(sx, sy, ex, ey)
         } else {
@@ -113,16 +108,23 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for WgcPipeHandler {
         .map_err(|e| format!("WGC 帧读取失败: {}", e))?;
 
         let raw_bytes = fb.as_nopadding_buffer(&mut self.scratch);
-        if let Some(ref mut stdin) = self.stdin {
-            if stdin.write_all(raw_bytes).is_err() {
-                capture_control.stop();
+        // Guard against transient resize mismatches so rawvideo pipe never skews
+        if raw_bytes.len() == self.expected_bytes {
+            if let Ok(mut slot) = self.latest_frame.lock() {
+                match slot.as_mut() {
+                    Some(existing) if existing.len() == raw_bytes.len() => {
+                        existing.copy_from_slice(raw_bytes);
+                    }
+                    _ => {
+                        *slot = Some(raw_bytes.to_vec());
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.stdin.take();
         Ok(())
     }
 }
@@ -130,6 +132,8 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for WgcPipeHandler {
 pub struct ActiveRecordingSession {
     #[cfg(target_os = "windows")]
     wgc_control: Option<windows_capture::capture::CaptureControl<WgcPipeHandler, String>>,
+    pacer_stop: Arc<AtomicBool>,
+    pacer_handle: Option<JoinHandle<()>>,
     ffmpeg_child: Child,
     audio_handle: AudioCaptureHandle,
     pointer_recorder: GlobalPointerRecorder,
@@ -440,6 +444,50 @@ pub fn start_native_capture(
         .spawn()
         .map_err(|e| format!("无法启动原生编码器 ({}): {}", ffmpeg.display(), e))?;
 
+    let expected_bytes = (pipe_w as usize) * (pipe_h as usize) * 4;
+    let latest_frame: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let pacer_stop = Arc::new(AtomicBool::new(false));
+
+    let mut ffmpeg_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法建立 FFmpeg 帧管道".to_string())?;
+
+    // Constant-frame-rate drift-free pacer thread: guarantees exact A/V sync with WASAPI
+    // and 60Hz pointer events even when the desktop is completely static.
+    let pacer_latest = Arc::clone(&latest_frame);
+    let pacer_stop_flag = Arc::clone(&pacer_stop);
+    let frame_period = Duration::from_nanos(1_000_000_000 / (fps as u64));
+    let pacer_handle = thread::spawn(move || {
+        let mut local_buf = vec![0u8; expected_bytes];
+        let mut has_first = false;
+        let mut next_tick = Instant::now();
+
+        while !pacer_stop_flag.load(Ordering::Relaxed) {
+            if let Ok(guard) = pacer_latest.lock() {
+                if let Some(ref frame) = *guard {
+                    if frame.len() == expected_bytes {
+                        local_buf.copy_from_slice(frame);
+                        has_first = true;
+                    }
+                }
+            }
+            if has_first {
+                if ffmpeg_stdin.write_all(&local_buf).is_err() {
+                    break;
+                }
+            }
+            next_tick += frame_period;
+            let now = Instant::now();
+            if next_tick > now {
+                thread::sleep(next_tick - now);
+            } else {
+                next_tick = now;
+            }
+        }
+        let _ = ffmpeg_stdin.flush();
+    });
+
     #[cfg(target_os = "windows")]
     let wgc_control = {
         use windows_capture::capture::GraphicsCaptureApiHandler;
@@ -450,15 +498,11 @@ pub fn start_native_capture(
         };
         use windows_capture::window::Window;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法建立 FFmpeg 帧管道".to_string())?;
         let min_interval = Duration::from_micros((1_000_000 / fps as u64).saturating_sub(1500));
         let flags = WgcPipeFlags {
-            ffmpeg_stdin: stdin,
+            latest_frame: Arc::clone(&latest_frame),
+            expected_bytes,
             crop: crop_rect,
-            min_frame_interval: min_interval,
         };
 
         let update_setting = MinimumUpdateIntervalSettings::Custom(min_interval);
@@ -522,6 +566,8 @@ pub fn start_native_capture(
     Ok(ActiveRecordingSession {
         #[cfg(target_os = "windows")]
         wgc_control,
+        pacer_stop,
+        pacer_handle: Some(pacer_handle),
         ffmpeg_child: child,
         audio_handle,
         pointer_recorder,
@@ -539,10 +585,14 @@ pub fn stop_native_capture(
     let duration = session.started_at.elapsed().as_secs_f64().max(0.5);
     let pointer_events = session.pointer_recorder.stop();
 
-    // Stop WGC capture thread first (this drops FFmpeg stdin so FFmpeg finishes cleanly)
+    // Stop WGC capture thread and CFR pacer thread (drops FFmpeg stdin cleanly)
     #[cfg(target_os = "windows")]
     if let Some(ctrl) = session.wgc_control.take() {
         let _ = ctrl.stop();
+    }
+    session.pacer_stop.store(true, Ordering::Relaxed);
+    if let Some(h) = session.pacer_handle.take() {
+        let _ = h.join();
     }
 
     // Stop WASAPI audio streams and flush WAV headers

@@ -1,5 +1,4 @@
 use crate::capture::{recordings_directory, resolve_ffmpeg_binary};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::Deserialize;
 use std::fs;
 use std::io::Write;
@@ -39,6 +38,21 @@ pub struct FramePipeExportJob {
     child: Child,
     stdin: Option<ChildStdin>,
     output_path: PathBuf,
+}
+
+
+fn probe_has_audio_stream(ffmpeg: &PathBuf, media_path: &str) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+    if let Ok(output) = cmd.args(["-hide_banner", "-i", media_path]).output() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return stderr.contains("Audio:");
+    }
+    false
 }
 
 fn select_video_codec(encoder: &str, codec: &str, detected: &str) -> &'static str {
@@ -150,7 +164,7 @@ pub fn begin_frame_pipe_export(
     let has_source_audio = cfg
         .source_audio_path
         .as_ref()
-        .map(|p| PathBuf::from(p).exists())
+        .map(|p| PathBuf::from(p).exists() && probe_has_audio_stream(&ffmpeg, p))
         .unwrap_or(false);
 
     if has_source_audio {
@@ -163,7 +177,7 @@ pub fn begin_frame_pipe_export(
                     let end = seg.source_start + seg.source_duration;
                     let rate = seg.playback_rate.clamp(0.5, 2.0);
                     parts.push(format!(
-                        "[1:a?]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,atempo={:.3}[a{}]",
+                        "[1:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,atempo={:.3}[a{}]",
                         seg.source_start, end, rate, i
                     ));
                     inputs.push(format!("[a{}]", i));
@@ -180,7 +194,7 @@ pub fn begin_frame_pipe_export(
                     "-map",
                     "0:v:0",
                     "-map",
-                    "[outa]?",
+                    "[outa]",
                     "-c:a",
                     "aac",
                     "-b:a",
@@ -192,7 +206,7 @@ pub fn begin_frame_pipe_export(
                     "-map",
                     "0:v:0",
                     "-map",
-                    "1:a?",
+                    "1:a:0",
                     "-c:a",
                     "aac",
                     "-b:a",
@@ -243,13 +257,10 @@ pub fn begin_frame_pipe_export(
     })
 }
 
-pub fn push_export_frame(job: &mut FramePipeExportJob, rgba_base64: &str) -> Result<(), String> {
-    let bytes = BASE64
-        .decode(rgba_base64)
-        .map_err(|e| format!("帧数据解码失败: {}", e))?;
+pub fn push_export_frame_raw(job: &mut FramePipeExportJob, rgba_bytes: &[u8]) -> Result<(), String> {
     if let Some(ref mut stdin) = job.stdin {
         stdin
-            .write_all(&bytes)
+            .write_all(rgba_bytes)
             .map_err(|e| format!("写入导出帧管道失败: {}", e))?;
         Ok(())
     } else {

@@ -207,7 +207,14 @@ fn begin_frame_pipe_export(
 }
 
 #[tauri::command]
-fn push_export_frame(state: State<'_, AppState>, rgba_base64: String) -> Result<(), String> {
+fn push_export_frame(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data,
+        _ => return Err("导出帧必须以原始二进制流传输".to_string()),
+    };
     let mut guard = state
         .active_export
         .lock()
@@ -215,7 +222,7 @@ fn push_export_frame(state: State<'_, AppState>, rgba_base64: String) -> Result<
     let job = guard
         .as_mut()
         .ok_or_else(|| "当前没有活跃的导出任务".to_string())?;
-    exporter::push_export_frame(job, &rgba_base64)
+    exporter::push_export_frame_raw(job, bytes)
 }
 
 #[tauri::command]

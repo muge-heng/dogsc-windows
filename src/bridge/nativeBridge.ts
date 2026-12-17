@@ -294,8 +294,9 @@ export async function beginFramePipeExport(config: FramePipeExportConfig): Promi
   return tauriInvoke<boolean>('begin_frame_pipe_export', { config });
 }
 
-export async function pushExportFrame(rgbaBase64: string): Promise<void> {
-  await tauriInvoke('push_export_frame', { rgbaBase64 });
+export async function pushExportFrame(rgbaBytes: Uint8ClampedArray): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('push_export_frame', new Uint8Array(rgbaBytes.buffer, rgbaBytes.byteOffset, rgbaBytes.byteLength));
 }
 
 export async function finishFramePipeExport(): Promise<string> {
