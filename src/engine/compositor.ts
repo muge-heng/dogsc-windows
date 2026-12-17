@@ -16,6 +16,7 @@ export interface CompositorRenderOptions {
   blurRadiusFactor: number;
   videoElement: HTMLVideoElement | null;
   cameraVideoElement?: HTMLVideoElement | null;
+  includeHtmlMotionsOnCanvas?: boolean;
 }
 
 export function getAspectDimensions(
@@ -569,17 +570,17 @@ export function renderCompositeFrame(
       } else {
         ctx.drawImage(options.cameraVideoElement, camX, camY, camSize, camSize);
       }
-    } else {
+    } else if (!options.includeHtmlMotionsOnCanvas) {
       const camGrad = ctx.createLinearGradient(camX, camY, camX + camSize, camY + camSize);
       camGrad.addColorStop(0, '#2A2A28');
       camGrad.addColorStop(1, '#1A1A18');
       ctx.fillStyle = camGrad;
       ctx.fillRect(camX, camY, camSize, camSize);
       ctx.fillStyle = '#D5D4CE';
-      ctx.font = `500 ${Math.max(10, Math.round(camSize * 0.12))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
+      ctx.font = `500 ${Math.max(10, Math.round(camSize * 0.11))}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('摄像头画中画', camX + camSize / 2, camY + camSize / 2);
+      ctx.fillText('未录制摄像头', camX + camSize / 2, camY + camSize / 2);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
     }
@@ -630,6 +631,65 @@ export function renderCompositeFrame(
         ctx.fillStyle = 'rgba(242, 242, 238, 0.88)';
         ctx.font = `500 ${secondarySize}px "AlibabaPuHuiTi", "Segoe UI", sans-serif`;
         ctx.fillText(cue.secondaryText, width / 2, boxY + boxH * 0.73);
+      }
+      ctx.restore();
+    }
+  }
+
+  // Burn HTML motion overlays into canvas during WYSIWYG export
+  if (options.includeHtmlMotionsOnCanvas && project.htmlMotions.length > 0) {
+    const sf = height / 720;
+    for (const m of project.htmlMotions) {
+      if (outputTime < m.startTime || outputTime > m.endTime) continue;
+      ctx.save();
+      const cx = (m.x / 100) * width;
+      const cy = (m.y / 100) * height;
+      ctx.translate(cx, cy);
+      ctx.rotate((m.rotation * Math.PI) / 180);
+      const sc = (m.scale / 100) * sf;
+      ctx.scale(sc, sc);
+      ctx.globalAlpha = Math.max(0, Math.min(1, m.opacity / 100));
+
+      ctx.font = '600 15px "AlibabaPuHuiTi", "Segoe UI", sans-serif';
+      const titleW = ctx.measureText(m.titleText || '').width;
+      ctx.font = '400 11.5px "AlibabaPuHuiTi", "Segoe UI", sans-serif';
+      const subW = m.subtitleText ? ctx.measureText(m.subtitleText).width : 0;
+      const cardW = Math.max(140, Math.max(titleW, subW) + 32);
+      const cardH = (m.badgeText ? 22 : 0) + 22 + (m.subtitleText ? 18 : 0) + 18;
+      const rx = -cardW / 2;
+      const ry = -cardH / 2;
+
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.24)';
+      ctx.shadowBlur = 20;
+      ctx.shadowOffsetY = 8;
+      drawRoundedRectPath(ctx, rx, ry, cardW, cardH, 10);
+      ctx.fillStyle = m.bgColor || '#FAFAF9';
+      ctx.fill();
+      ctx.shadowColor = 'transparent';
+
+      let curY = ry + 12;
+      if (m.badgeText) {
+        ctx.font = '600 11px "AlibabaPuHuiTi", "Segoe UI", sans-serif';
+        const bw = ctx.measureText(m.badgeText).width + 12;
+        drawRoundedRectPath(ctx, rx + 14, curY, bw, 18, 4);
+        ctx.fillStyle = m.accentColor || '#C4633F';
+        ctx.fill();
+        ctx.fillStyle = '#FFFFFF';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(m.badgeText, rx + 20, curY + 9);
+        curY += 23;
+      }
+
+      ctx.fillStyle = m.textColor || '#1C1C1B';
+      ctx.font = '600 15px "AlibabaPuHuiTi", "Segoe UI", sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillText(m.titleText || '', rx + 14, curY);
+      curY += 20;
+
+      if (m.subtitleText) {
+        ctx.globalAlpha *= 0.78;
+        ctx.font = '400 11.5px "AlibabaPuHuiTi", "Segoe UI", sans-serif';
+        ctx.fillText(m.subtitleText, rx + 14, curY);
       }
       ctx.restore();
     }

@@ -1,6 +1,19 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  getMcpStatus,
+  startMcpServer,
+  stopMcpServer,
+  type McpServerStatus,
+} from '../bridge/nativeBridge';
 import { exportSubtitlesToSrt, parseSrtToSubtitles } from '../core/srt';
-import type { HTMLMotionOverlay } from '../core/types';
+import type { AspectRatioPreset, BackgroundStyleKind, HTMLMotionOverlay } from '../core/types';
+import {
+  loadAiProviderConfig,
+  runRealAiEdit,
+  saveAiProviderConfig,
+  transcribeVideoWithWhisper,
+  type AiProviderConfig,
+} from '../engine/aiAssistant';
 import { nextUid, type EditorStore } from '../store/editorStore';
 import { IconPlus, IconSparkles } from './Icons';
 
@@ -17,14 +30,42 @@ interface AiMessage {
 
 export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
   const srtInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [aiConfig, setAiConfig] = useState<AiProviderConfig>(() => loadAiProviderConfig());
+  const [showAiConfig, setShowAiConfig] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<McpServerStatus>({
+    running: false,
+    endpoint: 'http://127.0.0.1:41739/mcp',
+  });
+
   const [aiInput, setAiInput] = useState('');
-  const [aiMessages, setAiMessages] = useState<AiMessage[]>([
-    {
-      id: 'm1',
-      role: 'assistant',
-      text: '已就绪。支持本地 MCP 桥接（Claude Code / Codex / Antigravity CLI），也可直接在这里下达剪辑指令，所有修改支持顶部一步撤销。',
-    },
-  ]);
+  const [aiMessages, setAiMessages] = useState<AiMessage[]>([]);
+
+  useEffect(() => {
+    void getMcpStatus().then(setMcpStatus);
+  }, []);
+
+  const updateAiConfig = (patch: Partial<AiProviderConfig>) => {
+    setAiConfig((prev) => {
+      const next = { ...prev, ...patch };
+      saveAiProviderConfig(next);
+      return next;
+    });
+  };
+
+  const toggleMcp = async () => {
+    try {
+      const next = mcpStatus.running ? await stopMcpServer() : await startMcpServer();
+      setMcpStatus(next);
+      store.flashNotice(
+        next.running ? `本地 MCP 服务已启动: ${next.endpoint}` : '本地 MCP 服务已停止'
+      );
+    } catch (err) {
+      store.flashNotice(err instanceof Error ? err.message : '切换 MCP 服务失败');
+    }
+  };
 
   const handleImportSrt = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -53,41 +94,122 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
     store.flashNotice('已导出 SRT 字幕文件');
   };
 
-  const runAiCommand = (promptText: string) => {
-    const clean = promptText.trim();
-    if (!clean) return;
-    const userMsg: AiMessage = { id: nextUid('u'), role: 'user', text: clean };
-    let reply = '已完成指令处理，你可以随时按 Ctrl+Z 一步撤销。';
-    let summary = '已更新当前工程';
+  const handleWhisperTranscribe = async () => {
+    if (!store.project.sourceVideoPath) {
+      store.flashNotice('请先录制或打开本地视频后再执行语音识别');
+      return;
+    }
+    if (!aiConfig.baseUrl.trim()) {
+      setShowAiConfig(true);
+      store.setLeftTab('ai');
+      store.flashNotice('请先在 AI 面板配置 Whisper 兼容接口地址');
+      return;
+    }
+    setAsrBusy(true);
+    try {
+      const cues = await transcribeVideoWithWhisper(aiConfig, store.project.sourceVideoPath);
+      store.replaceSubtitles(cues);
+      store.flashNotice(`Whisper 语音识别完成，已生成 ${cues.length} 条字幕`);
+    } catch (err) {
+      store.flashNotice(err instanceof Error ? err.message : '语音识别失败');
+    } finally {
+      setAsrBusy(false);
+    }
+  };
 
-    if (clean.includes('运镜') || clean.includes('缩放')) {
-      store.regenerateAutoZoom(1.55);
-      reply = '已根据录制光标与点击轨迹重新规划自动运镜，并自动剔除了停止录制点击。';
-      summary = '运镜 · 已按点击轨迹重新生成弹簧缩放';
-    } else if (clean.includes('3D') || clean.includes('3d') || clean.includes('透视')) {
-      store.addScreen3DAtPlayhead();
-      reply = '已在当前播放头位置添加 3D 动态透视运镜，开启了随光标微倾效果。';
-      summary = '3D 运镜 · 已插入 3.6s 动态微倾镜头';
-    } else if (clean.includes('动效') || clean.includes('角标') || clean.includes('标题')) {
-      store.addHtmlMotion('step-badge');
-      reply = '已在当前时间点插入原生 HTML 步骤角标动效，你可以直接在画布上点击修改文字。';
-      summary = '动效 · 已添加原生 HTML 步骤角标';
-    } else if (clean.includes('节能') || clean.includes('省电') || clean.includes('低配')) {
-      store.selectPerformancePreset('eco');
-      reply = '已将全局性能调控切换为「轻载节能」，预览代理降至 720p@30fps 并开启空闲降频。';
-      summary = '性能 · 已切换至轻载节能模式';
-    } else {
-      store.splitAtPlayhead();
-      reply = '已在播放头位置完成智能切分，方便你继续波纹删剪或调整局部外观。';
-      summary = '剪辑 · 已在播放头切分主轨道';
+  const executeToolAction = (toolName: string, args: Record<string, unknown>): string => {
+    switch (toolName) {
+      case 'split_at_playhead':
+        store.splitAtPlayhead();
+        return '已在播放头切分主轨道';
+      case 'regenerate_auto_zoom': {
+        const scale = typeof args.scale === 'number' ? args.scale : 1.55;
+        store.regenerateAutoZoom(scale);
+        return `已按点击轨迹重新规划自动运镜 (${scale}x)`;
+      }
+      case 'add_screen_3d':
+        store.addScreen3DAtPlayhead();
+        return '已插入 3D 动态微倾运镜段';
+      case 'add_html_motion': {
+        const tpl = (args.templateId as HTMLMotionOverlay['templateId']) || 'step-badge';
+        store.addHtmlMotion(tpl);
+        return `已添加 HTML 动效 (${tpl})`;
+      }
+      case 'add_blur_mask': {
+        const mode = args.mode === 'spotlight' ? 'spotlight' : 'blur';
+        store.addMask(mode);
+        return mode === 'spotlight' ? '已添加聚光遮罩' : '已添加局部柔化遮罩';
+      }
+      case 'update_appearance': {
+        const patch: Record<string, unknown> = {};
+        if (typeof args.aspectRatio === 'string') {
+          patch.aspectRatio = args.aspectRatio as AspectRatioPreset;
+        }
+        if (typeof args.backgroundKind === 'string') {
+          patch.backgroundKind = args.backgroundKind as BackgroundStyleKind;
+        }
+        if (typeof args.padding === 'number') patch.padding = args.padding;
+        if (typeof args.cornerRadius === 'number') patch.cornerRadius = args.cornerRadius;
+        store.updateAppearance(patch);
+        return '已更新画布外观参数';
+      }
+      case 'set_performance_preset': {
+        const preset =
+          args.preset === 'eco' || args.preset === 'max' ? args.preset : 'balanced';
+        store.selectPerformancePreset(preset);
+        return `已切换性能档位 (${preset})`;
+      }
+      default:
+        return `未识别的工具调用: ${toolName}`;
+    }
+  };
+
+  const handleSendAi = async () => {
+    const clean = aiInput.trim();
+    if (!clean || aiBusy) return;
+
+    const isLocalOllama = aiConfig.baseUrl.includes('localhost') || aiConfig.baseUrl.includes('127.0.0.1');
+    if (!aiConfig.apiKey.trim() && !isLocalOllama) {
+      setShowAiConfig(true);
+      store.flashNotice('请先填写 API Key 或切换为本地 Ollama 地址');
+      return;
     }
 
-    setAiMessages((prev) => [
-      ...prev,
-      userMsg,
-      { id: nextUid('a'), role: 'assistant', text: reply, actionSummary: summary },
-    ]);
+    const userMsg: AiMessage = { id: nextUid('u'), role: 'user', text: clean };
+    setAiMessages((prev) => [...prev, userMsg]);
     setAiInput('');
+    setAiBusy(true);
+
+    try {
+      const res = await runRealAiEdit(
+        aiConfig,
+        clean,
+        store.project,
+        store.currentTime,
+        executeToolAction
+      );
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: nextUid('a'),
+          role: 'assistant',
+          text: res.reply,
+          actionSummary:
+            res.executedSummaries.length > 0 ? res.executedSummaries.join(' · ') : undefined,
+        },
+      ]);
+    } catch (err) {
+      setAiMessages((prev) => [
+        ...prev,
+        {
+          id: nextUid('err'),
+          role: 'assistant',
+          text: err instanceof Error ? err.message : '调用大模型接口失败，请检查配置',
+        },
+      ]);
+    } finally {
+      setAiBusy(false);
+    }
   };
 
   const motionTemplates: { id: HTMLMotionOverlay['templateId']; title: string; badge: string }[] = [
@@ -117,7 +239,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
             className={`tab-btn ${store.leftTab === 'ai' ? 'active' : ''}`}
             onClick={() => store.setLeftTab('ai')}
           >
-            AI
+            AI / MCP
           </button>
         </div>
       </div>
@@ -128,7 +250,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
             <div className="section-label">
               <span>原生 HTML 动效库</span>
               <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontWeight: 400 }}>
-                点击即加到播放头
+                导出时同步烧录
               </span>
             </div>
             <div className="motion-grid">
@@ -139,65 +261,35 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                   onClick={() => store.addHtmlMotion(tpl.id)}
                 >
                   <div className="motion-tile-preview">{tpl.badge}</div>
-                  <span className="motion-tile-title">{tpl.title}</span>
+                  <div className="motion-tile-title">{tpl.title}</div>
                 </button>
               ))}
             </div>
 
             <div className="section-label" style={{ marginTop: 6 }}>
-              <span>画面局部遮罩</span>
+              <span>隐私遮罩与聚焦</span>
             </div>
             <div className="chip-row">
               <button className="chip-btn" onClick={() => store.addMask('blur')}>
-                + 添加隐私柔化
+                + 局部柔化遮罩
               </button>
               <button className="chip-btn" onClick={() => store.addMask('spotlight')}>
-                + 添加聚光突出
+                + 聚光突出区域
               </button>
             </div>
 
             <div className="section-label" style={{ marginTop: 6 }}>
-              <span>快捷场景预设</span>
+              <span>运镜快捷动作</span>
             </div>
             <div className="chip-row">
-              <button
-                className="chip-btn"
-                onClick={() =>
-                  store.updateAppearance({
-                    backgroundKind: 'fluid-ocean',
-                    mockup: 'windows11',
-                    padding: 64,
-                    cornerRadius: 16,
-                  })
-                }
-              >
-                深海 Win11
+              <button className="chip-btn" onClick={() => store.regenerateAutoZoom(1.55)}>
+                按点击轨迹重算缩放
               </button>
-              <button
-                className="chip-btn"
-                onClick={() =>
-                  store.updateAppearance({
-                    backgroundKind: 'warm-sand',
-                    mockup: 'macos',
-                    padding: 76,
-                    cornerRadius: 18,
-                  })
-                }
-              >
-                暖沙极简
+              <button className="chip-btn" onClick={store.addManualZoomAtPlayhead}>
+                + 手动缩放段
               </button>
-              <button
-                className="chip-btn"
-                onClick={() =>
-                  store.updateAppearance({
-                    backgroundKind: 'graphite-studio',
-                    mockup: 'minimal-glass',
-                    padding: 52,
-                    cornerRadius: 14,
-                  })
-                }
-              >
-                石墨工作室
+              <button className="chip-btn" onClick={store.addScreen3DAtPlayhead}>
+                + 3D 微倾镜头
               </button>
             </div>
           </>
@@ -205,52 +297,65 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
 
         {store.leftTab === 'subtitles' && (
           <>
+            <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <button
+                className="export-btn"
+                style={{ width: '100%', justifyContent: 'center' }}
+                disabled={asrBusy || !store.project.sourceVideoPath}
+                onClick={() => void handleWhisperTranscribe()}
+              >
+                <IconSparkles size={13} />
+                <span>{asrBusy ? '正在提取音轨并识别...' : 'Whisper 语音识别生成字幕'}</span>
+              </button>
+              <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                使用 AI 面板配置的 OpenAI / Groq / SiliconFlow / 本地 Whisper 接口转录真实音轨。
+              </div>
+            </div>
+
             <div className="control-row">
+              <button className="chip-btn" onClick={() => srtInputRef.current?.click()}>
+                导入 SRT
+              </button>
+              <button className="chip-btn" onClick={handleExportSrt}>
+                导出 SRT
+              </button>
               <button
                 className="chip-btn"
                 onClick={() => {
-                  const id = nextUid('sub');
+                  const t = Number(store.currentTime.toFixed(2));
                   store.replaceSubtitles([
                     ...store.project.subtitles,
                     {
-                      id,
-                      startTime: Number(store.currentTime.toFixed(2)),
-                      endTime: Number((store.currentTime + 2.8).toFixed(2)),
-                      primaryText: '新双语字幕',
-                      secondaryText: 'New bilingual caption',
+                      id: nextUid('sub'),
+                      startTime: t,
+                      endTime: t + 2.5,
+                      primaryText: '新字幕文本',
+                      secondaryText: '',
                     },
                   ]);
-                  store.setSelection({ kind: 'subtitle', id });
                 }}
               >
                 <IconPlus size={12} /> 新增
               </button>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button className="chip-btn" onClick={() => srtInputRef.current?.click()}>
-                  导入 SRT
-                </button>
-                <button className="chip-btn" onClick={handleExportSrt}>
-                  导出 SRT
-                </button>
-              </div>
               <input
                 ref={srtInputRef}
                 type="file"
-                accept=".srt,text/plain"
+                accept=".srt,.txt"
                 style={{ display: 'none' }}
                 onChange={handleImportSrt}
               />
             </div>
 
             {store.project.subtitles.map((cue) => {
-              const isSelected = store.selection.kind === 'subtitle' && store.selection.id === cue.id;
+              const active =
+                store.currentTime >= cue.startTime && store.currentTime <= cue.endTime;
               return (
                 <div
                   key={cue.id}
-                  className={`subtitle-item ${isSelected ? 'active' : ''}`}
+                  className={`subtitle-item ${active ? 'active' : ''}`}
                   onClick={() => {
-                    store.setSelection({ kind: 'subtitle', id: cue.id });
                     store.setCurrentTime(cue.startTime + 0.05);
+                    store.setSelection({ kind: 'subtitle', id: cue.id });
                   }}
                 >
                   <div className="subtitle-time tabular">
@@ -259,27 +364,25 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
                   <input
                     className="subtitle-input"
                     value={cue.primaryText}
-                    onChange={(e) => {
-                      const val = e.target.value;
+                    onChange={(e) =>
                       store.replaceSubtitles(
-                        store.project.subtitles.map((s) =>
-                          s.id === cue.id ? { ...s, primaryText: val } : s
+                        store.project.subtitles.map((c) =>
+                          c.id === cue.id ? { ...c, primaryText: e.target.value } : c
                         )
-                      );
-                    }}
+                      )
+                    }
                   />
                   <input
                     className="subtitle-input secondary"
+                    placeholder="双语副字幕（可选）"
                     value={cue.secondaryText ?? ''}
-                    placeholder="第二语言字幕（可选）"
-                    onChange={(e) => {
-                      const val = e.target.value;
+                    onChange={(e) =>
                       store.replaceSubtitles(
-                        store.project.subtitles.map((s) =>
-                          s.id === cue.id ? { ...s, secondaryText: val } : s
+                        store.project.subtitles.map((c) =>
+                          c.id === cue.id ? { ...c, secondaryText: e.target.value } : c
                         )
-                      );
-                    }}
+                      )
+                    }
                   />
                 </div>
               );
@@ -288,74 +391,164 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({ store }) => {
         )}
 
         {store.leftTab === 'ai' && (
-          <>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1 }}>
-              {aiMessages.map((m) => (
-                <div
-                  key={m.id}
-                  className="card-box"
-                  style={{
-                    background:
-                      m.role === 'user' ? 'var(--control-well)' : 'var(--panel-raised)',
-                    alignSelf: m.role === 'user' ? 'flex-end' : 'stretch',
-                  }}
-                >
-                  <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>{m.text}</div>
-                  {m.actionSummary && (
-                    <div
-                      style={{
-                        marginTop: 7,
-                        paddingTop: 6,
-                        borderTop: '1px solid var(--hairline)',
-                        fontSize: 11,
-                        color: 'var(--success)',
-                        fontWeight: 500,
-                      }}
-                    >
-                      本轮修改已应用 · {m.actionSummary}
-                    </div>
-                  )}
-                </div>
-              ))}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, height: '100%' }}>
+            {/* Real Local Loopback MCP Server Card */}
+            <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="control-row">
+                <span style={{ fontWeight: 600, fontSize: 12 }}>本地 MCP 服务</span>
+                <button
+                  className={`switch-btn ${mcpStatus.running ? 'on' : ''}`}
+                  onClick={() => void toggleMcp()}
+                  aria-label="开关本地 MCP 服务"
+                />
+              </div>
+              <div className="tabular" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                {mcpStatus.running ? `运行中 · ${mcpStatus.endpoint}` : '未启动 (127.0.0.1:41739)'}
+              </div>
             </div>
 
-            <div className="chip-row">
-              <button className="chip-btn" onClick={() => runAiCommand('自动规划点击运镜')}>
-                自动规划运镜
-              </button>
-              <button className="chip-btn" onClick={() => runAiCommand('添加 3D 透视运镜')}>
-                添加 3D 透视
-              </button>
-              <button className="chip-btn" onClick={() => runAiCommand('插入 HTML 步骤动效')}>
-                插入步骤动效
-              </button>
-              <button className="chip-btn" onClick={() => runAiCommand('切换节能模式')}>
-                切换节能模式
-              </button>
+            {/* Real OpenAI-Compatible API Config Card */}
+            <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="control-row">
+                <span style={{ fontWeight: 600, fontSize: 12 }}>模型接口配置</span>
+                <button
+                  className="chip-btn"
+                  onClick={() => setShowAiConfig((v) => !v)}
+                >
+                  {showAiConfig ? '收起' : '展开配置'}
+                </button>
+              </div>
+              {showAiConfig && (
+                <>
+                  <div className="chip-row">
+                    <button
+                      className="chip-btn"
+                      onClick={() =>
+                        updateAiConfig({
+                          baseUrl: 'https://api.openai.com/v1',
+                          chatModel: 'gpt-4o-mini',
+                          whisperModel: 'whisper-1',
+                        })
+                      }
+                    >
+                      OpenAI
+                    </button>
+                    <button
+                      className="chip-btn"
+                      onClick={() =>
+                        updateAiConfig({
+                          baseUrl: 'https://api.deepseek.com/v1',
+                          chatModel: 'deepseek-chat',
+                        })
+                      }
+                    >
+                      DeepSeek
+                    </button>
+                    <button
+                      className="chip-btn"
+                      onClick={() =>
+                        updateAiConfig({
+                          baseUrl: 'http://localhost:11434/v1',
+                          apiKey: '',
+                          chatModel: 'qwen2.5:7b',
+                        })
+                      }
+                    >
+                      本地 Ollama
+                    </button>
+                  </div>
+                  <input
+                    className="text-field"
+                    placeholder="Base URL (如 https://api.openai.com/v1)"
+                    value={aiConfig.baseUrl}
+                    onChange={(e) => updateAiConfig({ baseUrl: e.target.value })}
+                  />
+                  <input
+                    className="text-field"
+                    type="password"
+                    placeholder="API Key (本地 Ollama 可留空)"
+                    value={aiConfig.apiKey}
+                    onChange={(e) => updateAiConfig({ apiKey: e.target.value })}
+                  />
+                  <input
+                    className="text-field"
+                    placeholder="对话模型 (如 gpt-4o-mini / qwen2.5:7b)"
+                    value={aiConfig.chatModel}
+                    onChange={(e) => updateAiConfig({ chatModel: e.target.value })}
+                  />
+                  <input
+                    className="text-field"
+                    placeholder="Whisper 模型 (如 whisper-1)"
+                    value={aiConfig.whisperModel}
+                    onChange={(e) => updateAiConfig({ whisperModel: e.target.value })}
+                  />
+                </>
+              )}
+            </div>
+
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto' }}>
+              {aiMessages.length === 0 ? (
+                <div className="recent-empty" style={{ textAlign: 'left', lineHeight: 1.5 }}>
+                  配置 OpenAI / DeepSeek / 本地 Ollama 接口后，AI 会通过真实 Function Calling 读取当前工程并直接执行剪辑，所有操作支持 Ctrl+Z 撤销。
+                </div>
+              ) : (
+                aiMessages.map((m) => (
+                  <div
+                    key={m.id}
+                    className="card-box"
+                    style={{
+                      background: m.role === 'user' ? 'var(--control-well)' : 'var(--panel-raised)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        color: m.role === 'user' ? 'var(--text-tertiary)' : 'var(--accent)',
+                        marginBottom: 4,
+                      }}
+                    >
+                      {m.role === 'user' ? '你' : aiConfig.chatModel}
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>{m.text}</div>
+                    {m.actionSummary && (
+                      <div
+                        style={{
+                          marginTop: 6,
+                          padding: '4px 7px',
+                          borderRadius: 6,
+                          background: 'var(--bg-deep)',
+                          fontSize: 11,
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        {m.actionSummary}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
 
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                runAiCommand(aiInput);
+                void handleSendAi();
               }}
-              style={{ display: 'flex', gap: 6, marginTop: 4 }}
+              style={{ display: 'flex', gap: 6 }}
             >
               <input
                 className="text-field"
+                placeholder={aiBusy ? '正在调用模型...' : '输入真实剪辑指令...'}
+                disabled={aiBusy}
                 value={aiInput}
                 onChange={(e) => setAiInput(e.target.value)}
-                placeholder="输入指令，例如：自动规划运镜..."
               />
-              <button
-                type="submit"
-                className="pill-btn"
-                style={{ padding: '0 10px', flexShrink: 0 }}
-              >
-                <IconSparkles size={13} />
+              <button type="submit" className="export-btn" disabled={aiBusy} style={{ height: 28 }}>
+                发送
               </button>
             </form>
-          </>
+          </div>
         )}
       </div>
     </aside>

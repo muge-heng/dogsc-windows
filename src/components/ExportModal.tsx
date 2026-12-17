@@ -8,10 +8,11 @@ import { IconClose, IconExport } from './Icons';
 interface ExportModalProps {
   store: EditorStore;
   videoRef: React.RefObject<HTMLVideoElement>;
+  cameraVideoRef?: React.RefObject<HTMLVideoElement>;
   onClose: () => void;
 }
 
-export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, onClose }) => {
+export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, cameraVideoRef, onClose }) => {
   const [req, setReq] = useState<ExportRequest>({
     format: 'mp4',
     codec: 'h264',
@@ -44,7 +45,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ store, videoRef, onClo
         (pct, msg) => {
           setProgress(pct);
           setStatusText(msg);
-        }
+        },
+        cameraVideoRef?.current ?? null
       );
       setResult(res);
     } catch (err) {

@@ -51,6 +51,8 @@ export function createEmptyProject(): ProjectState {
     sourceDuration: 0,
     sourceVideoUrl: null,
     sourceVideoPath: null,
+    sourceWebcamUrl: null,
+    sourceWebcamPath: null,
     isDemoMode: false,
     segments: [],
     pointerEvents: [],
@@ -438,7 +440,9 @@ export function useEditorStore() {
       videoUrl: string,
       duration: number,
       pointerEvents: PointerEventRecord[] = [],
-      videoPath: string | null = null
+      videoPath: string | null = null,
+      webcamUrl: string | null = null,
+      webcamPath: string | null = null
     ) => {
       const safeDur = Math.max(0.5, duration);
       const segs = [
@@ -462,7 +466,13 @@ export function useEditorStore() {
         sourceDuration: safeDur,
         sourceVideoUrl: videoUrl,
         sourceVideoPath: videoPath,
+        sourceWebcamUrl: webcamUrl,
+        sourceWebcamPath: webcamPath,
         isDemoMode: false,
+        appearance: {
+          ...prev.appearance,
+          cameraEnabled: Boolean(webcamUrl),
+        },
         segments: segs,
         pointerEvents,
         zoomClips: zooms,

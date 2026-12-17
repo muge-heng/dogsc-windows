@@ -1,70 +1,166 @@
-import { isTauriEnvironment, runNativeFfmpegExport } from '../bridge/nativeBridge';
-import { getTotalOutputDuration } from '../core/timelineMap';
+import {
+  beginFramePipeExport,
+  exportAudioM4a,
+  finishFramePipeExport,
+  isTauriEnvironment,
+  pushExportFrame,
+} from '../bridge/nativeBridge';
+import { getTotalOutputDuration, mapOutputTimeToSource } from '../core/timelineMap';
 import type { ExportRequest, PerformanceConfig, ProjectState } from '../core/types';
 import { getAspectDimensions, renderCompositeFrame } from './compositor';
+
+function uint8ToBase64(bytes: Uint8ClampedArray): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, Array.from(slice));
+  }
+  return btoa(binary);
+}
+
+async function seekVideoExact(video: HTMLVideoElement | null, targetTime: number): Promise<void> {
+  if (!video || !video.src || video.readyState < 1) return;
+  const clamped = Math.max(
+    0,
+    Math.min(targetTime, Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.02) : targetTime)
+  );
+  if (Math.abs(video.currentTime - clamped) < 0.008) return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener('seeked', done);
+      resolve();
+    };
+    video.addEventListener('seeked', done, { once: true });
+    video.currentTime = clamped;
+    window.setTimeout(done, 180);
+  });
+}
 
 export async function exportProject(
   project: ProjectState,
   request: ExportRequest,
   perf: PerformanceConfig,
   videoElement: HTMLVideoElement | null,
-  onProgress: (percent: number, message: string) => void
+  onProgress: (percent: number, message: string) => void,
+  cameraVideoElement: HTMLVideoElement | null = null
 ): Promise<{ filename: string; downloadUrl?: string; nativePath?: string }> {
-  // Prefer native Rust + FFmpeg hardware pipeline when running inside Tauri on Windows 11
-  if (isTauriEnvironment() && project.sourceVideoPath) {
-    const res = await runNativeFfmpegExport(
-      project.sourceVideoPath,
-      project.segments,
-      request,
-      perf,
-      onProgress
-    );
+  const totalDuration = Math.max(0.5, getTotalOutputDuration(project.segments));
+
+  // Audio-only M4A native export
+  if (request.format === 'm4a') {
+    if (!isTauriEnvironment() || !project.sourceVideoPath) {
+      throw new Error('纯音频 M4A 导出需要本地录制的源视频文件');
+    }
+    onProgress(15, '正在提取并按时间轴剪辑音轨...');
+    const outPath = await exportAudioM4a(project.sourceVideoPath, project.segments, perf);
+    onProgress(100, '音频导出完成');
     return {
-      filename: res.outputPath.split(/[\\/]/).pop() || `${project.name}.${request.format}`,
-      nativePath: res.outputPath,
+      filename: outPath.split(/[\\/]/).pop() || `${project.name}.m4a`,
+      nativePath: outPath,
     };
   }
 
-  // Browser / Demo mode: real Canvas MediaRecorder offline-paced export
-  const heightMap = { '1080p': 720, '1440p': 1080, '4k': 1440 } as const;
+  const heightMap = { '1080p': 1080, '1440p': 1440, '4k': 2160 } as const;
   const dims = getAspectDimensions(project.appearance.aspectRatio, heightMap[request.resolution]);
+  const evenW = Math.floor(dims.width / 2) * 2;
+  const evenH = Math.floor(dims.height / 2) * 2;
+
   const canvas = document.createElement('canvas');
-  canvas.width = dims.width;
-  canvas.height = dims.height;
-  const ctx = canvas.getContext('2d');
+  canvas.width = evenW;
+  canvas.height = evenH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('无法初始化导出画布上下文');
 
-  const totalDuration = Math.max(0.5, getTotalOutputDuration(project.segments));
+  // TRUE WYSIWYG Native Windows 11 Frame-Pipe Hardware Export (Tauri + Bundled FFmpeg)
+  if (isTauriEnvironment()) {
+    onProgress(2, '正在初始化原生硬件编码管线 (RGBA Frame Pipe)...');
+    await beginFramePipeExport({
+      projectName: project.name,
+      width: evenW,
+      height: evenH,
+      fps: request.fps,
+      codec: request.codec,
+      quality: request.quality,
+      encoder: request.encoder,
+      threads: perf.exportThreads,
+      priority: perf.exportPriority,
+      sourceAudioPath: project.sourceVideoPath,
+      segments: project.segments.map((s) => ({
+        sourceStart: s.sourceStart,
+        sourceDuration: s.sourceDuration,
+        playbackRate: s.playbackRate,
+      })),
+    });
+
+    const totalFrames = Math.max(1, Math.ceil(totalDuration * request.fps));
+    for (let f = 0; f < totalFrames; f++) {
+      const outTime = f / request.fps;
+      const hit = mapOutputTimeToSource(project.segments, outTime);
+      if (hit && !project.isDemoMode) {
+        await Promise.all([
+          seekVideoExact(videoElement, hit.sourceTime),
+          seekVideoExact(cameraVideoElement, hit.sourceTime),
+        ]);
+      }
+
+      renderCompositeFrame(ctx, evenW, evenH, project, {
+        outputTime: outTime,
+        allowAnimatedBg: true,
+        blurRadiusFactor: 1,
+        videoElement,
+        cameraVideoElement,
+        includeHtmlMotionsOnCanvas: true,
+      });
+
+      const imgData = ctx.getImageData(0, 0, evenW, evenH);
+      await pushExportFrame(uint8ToBase64(imgData.data));
+
+      if (f % 4 === 0 || f === totalFrames - 1) {
+        const pct = Math.min(96, Math.round(((f + 1) / totalFrames) * 92 + 3));
+        onProgress(pct, `正在逐帧硬件编码 (${f + 1} / ${totalFrames} 帧 · ${evenW}x${evenH})`);
+      }
+    }
+
+    onProgress(98, '正在封装 MP4 与音轨...');
+    const outputPath = await finishFramePipeExport();
+    onProgress(100, '导出完成');
+    return {
+      filename: outputPath.split(/[\\/]/).pop() || `${project.name}.mp4`,
+      nativePath: outputPath,
+    };
+  }
+
+  // Fallback for browser preview testing
   const stream = canvas.captureStream(request.fps);
   const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
     ? 'video/webm;codecs=vp9'
     : 'video/webm';
-
-  const bitrateMap = { compact: 4_000_000, balanced: 8_000_000, high: 14_000_000 } as const;
   const recorder = new MediaRecorder(stream, {
     mimeType,
-    videoBitsPerSecond: bitrateMap[request.quality],
+    videoBitsPerSecond: 8_000_000,
   });
-
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
     if (e.data.size > 0) chunks.push(e.data);
   };
-
   const finished = new Promise<Blob>((resolve) => {
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
   });
-
   recorder.start();
-  onProgress(5, '正在逐帧合成画面与运镜...');
 
   const stepSec = 1 / Math.min(request.fps, 30);
   for (let t = 0; t <= totalDuration; t += stepSec) {
-    renderCompositeFrame(ctx, dims.width, dims.height, project, {
+    renderCompositeFrame(ctx, evenW, evenH, project, {
       outputTime: t,
       allowAnimatedBg: true,
       blurRadiusFactor: 1,
       videoElement,
+      cameraVideoElement,
+      includeHtmlMotionsOnCanvas: true,
     });
     const pct = Math.min(96, Math.round((t / totalDuration) * 90 + 5));
     onProgress(pct, `正在渲染成片 (${t.toFixed(1)}s / ${totalDuration.toFixed(1)}s)`);

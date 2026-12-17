@@ -228,6 +228,8 @@ export interface ProjectState {
   sourceDuration: number;
   sourceVideoUrl: string | null;
   sourceVideoPath: string | null;
+  sourceWebcamUrl?: string | null;
+  sourceWebcamPath?: string | null;
   isDemoMode: boolean;
   segments: RecordingSegment[];
   pointerEvents: PointerEventRecord[];

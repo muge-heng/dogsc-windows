@@ -17,6 +17,7 @@ import { IconFolder, IconPause, IconPlay, IconRecord } from './Icons';
 interface PreviewStageProps {
   store: EditorStore;
   videoRef: React.RefObject<HTMLVideoElement>;
+  cameraVideoRef?: React.RefObject<HTMLVideoElement>;
   resourceStats: SystemResourceStats;
   onFpsSample: (fps: number, throttled: boolean) => void;
 }
@@ -40,6 +41,7 @@ function formatCreatedTime(unixSec: number): string {
 export const PreviewStage: React.FC<PreviewStageProps> = ({
   store,
   videoRef,
+  cameraVideoRef,
   resourceStats,
   onFpsSample,
 }) => {
@@ -72,16 +74,17 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
 
   const handleOpenRecent = async (item: RecentRecordingItem) => {
     const srcUrl = await convertLocalVideoSrc(item.videoPath);
+    const camUrl = item.webcamPath ? await convertLocalVideoSrc(item.webcamPath) : null;
     const pointerEvents = await loadRecordingPointerEvents(item.videoPath);
     const probe = document.createElement('video');
     probe.preload = 'metadata';
     probe.src = srcUrl;
     probe.onloadedmetadata = () => {
       const dur = Number.isFinite(probe.duration) && probe.duration > 0 ? probe.duration : 10;
-      store.loadImportedMedia(item.name, srcUrl, dur, pointerEvents, item.videoPath);
+      store.loadImportedMedia(item.name, srcUrl, dur, pointerEvents, item.videoPath, camUrl, item.webcamPath ?? null);
     };
     probe.onerror = () => {
-      store.loadImportedMedia(item.name, srcUrl, 10, pointerEvents, item.videoPath);
+      store.loadImportedMedia(item.name, srcUrl, 10, pointerEvents, item.videoPath, camUrl, item.webcamPath ?? null);
     };
   };
 
@@ -146,12 +149,16 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
-      // Sync source HTMLVideoElement if real recorded/imported media is loaded
+      // Sync source HTMLVideoElement & real webcam HTMLVideoElement
       const vid = videoRef.current;
-      if (vid && !store.project.isDemoMode && store.project.sourceVideoUrl) {
-        const hit = mapOutputTimeToSource(store.project.segments, outTime);
-        if (hit && Math.abs(vid.currentTime - hit.sourceTime) > 0.08) {
+      const camVid = cameraVideoRef?.current ?? null;
+      const hit = mapOutputTimeToSource(store.project.segments, outTime);
+      if (hit && !store.project.isDemoMode) {
+        if (vid && store.project.sourceVideoUrl && Math.abs(vid.currentTime - hit.sourceTime) > 0.08) {
           vid.currentTime = hit.sourceTime;
+        }
+        if (camVid && store.project.sourceWebcamUrl && Math.abs(camVid.currentTime - hit.sourceTime) > 0.08) {
+          camVid.currentTime = hit.sourceTime;
         }
       }
 
@@ -160,6 +167,7 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         allowAnimatedBg: allowBg,
         blurRadiusFactor: blurFactor,
         videoElement: vid,
+        cameraVideoElement: camVid,
       });
     };
 
@@ -422,11 +430,23 @@ export const PreviewStage: React.FC<PreviewStageProps> = ({
         )}
       </div>
 
-      {/* Hidden media element for real recorded / imported local video playback */}
+      {/* Hidden media elements for real recorded / imported local video & webcam playback */}
       {store.project.sourceVideoUrl && (
         <video
           ref={videoRef}
           src={store.project.sourceVideoUrl}
+          muted
+          playsInline
+          preload="auto"
+          onLoadedData={() => setVideoReadyTick((n) => n + 1)}
+          onSeeked={() => setVideoReadyTick((n) => n + 1)}
+          style={{ display: 'none' }}
+        />
+      )}
+      {store.project.sourceWebcamUrl && cameraVideoRef && (
+        <video
+          ref={cameraVideoRef}
+          src={store.project.sourceWebcamUrl}
           muted
           playsInline
           preload="auto"

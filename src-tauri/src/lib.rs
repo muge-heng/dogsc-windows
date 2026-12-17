@@ -1,15 +1,29 @@
+mod audio_capture;
 mod capture;
 mod exporter;
+mod mcp_server;
 mod performance;
 mod pointer_hook;
 mod window_affinity;
 
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectedAreaPayload {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
 
 struct AppState {
     detected_encoder: Mutex<String>,
     active_recording: Mutex<Option<capture::ActiveRecordingSession>>,
+    active_export: Mutex<Option<exporter::FramePipeExportJob>>,
+    mcp_server: Mutex<Option<mcp_server::McpServerHandle>>,
 }
 
 #[tauri::command]
@@ -18,17 +32,55 @@ fn list_capture_sources() -> Vec<capture::CaptureSourceItem> {
 }
 
 #[tauri::command]
+fn list_audio_devices() -> Vec<audio_capture::AudioDeviceInfo> {
+    audio_capture::list_audio_devices()
+}
+
+#[tauri::command]
 fn set_exclude_from_capture(window: WebviewWindow, exclude: bool) -> Result<bool, String> {
     window_affinity::set_window_capture_exclusion(&window, exclude)
+}
+
+#[tauri::command]
+fn open_area_picker(app: AppHandle) -> Result<(), String> {
+    if let Some(picker) = app.get_webview_window("area-picker") {
+        let _ = window_affinity::set_window_capture_exclusion(&picker, true);
+        let _ = picker.show();
+        let _ = picker.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn confirm_area_selection(app: AppHandle, area: SelectedAreaPayload) -> Result<(), String> {
+    if let Some(picker) = app.get_webview_window("area-picker") {
+        let _ = picker.hide();
+    }
+    if let Some(recorder) = app.get_webview_window("recorder") {
+        let _ = recorder.emit("area-selected", area);
+        let _ = recorder.show();
+        let _ = recorder.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_area_selection(app: AppHandle) -> Result<(), String> {
+    if let Some(picker) = app.get_webview_window("area-picker") {
+        let _ = picker.hide();
+    }
+    if let Some(recorder) = app.get_webview_window("recorder") {
+        let _ = recorder.show();
+        let _ = recorder.set_focus();
+    }
+    Ok(())
 }
 
 #[tauri::command]
 fn start_native_recording(
     app: AppHandle,
     state: State<'_, AppState>,
-    source: capture::CaptureSourceItem,
-    fps: u32,
-    encoder: String,
+    options: capture::RecordingOptions,
 ) -> Result<bool, String> {
     let mut guard = state
         .active_recording
@@ -43,7 +95,7 @@ fn start_native_recording(
         .map(|s| s.clone())
         .unwrap_or_else(|_| "CPU libx264".to_string());
 
-    let session = capture::start_native_capture(&app, &source, fps, &encoder, &detected)?;
+    let session = capture::start_native_capture(&app, &options, &detected)?;
     *guard = Some(session);
     Ok(true)
 }
@@ -56,8 +108,20 @@ fn stop_native_recording(
         .active_recording
         .lock()
         .map_err(|_| "录制状态锁异常".to_string())?;
-    let session = guard.take().ok_or_else(|| "当前没有正在进行的录制".to_string())?;
+    let session = guard
+        .take()
+        .ok_or_else(|| "当前没有正在进行的录制".to_string())?;
     capture::stop_native_capture(session)
+}
+
+#[tauri::command]
+fn save_sidecar_webcam(video_path: String, base64_webm: String) -> Result<String, String> {
+    capture::save_sidecar_webcam(&video_path, &base64_webm)
+}
+
+#[tauri::command]
+fn extract_audio_for_asr(app: AppHandle, video_path: String) -> Result<String, String> {
+    capture::extract_audio_for_asr(&app, &video_path)
 }
 
 #[tauri::command]
@@ -119,33 +183,110 @@ fn get_system_resources(state: State<'_, AppState>) -> performance::NativeResour
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn export_project_ffmpeg(
+fn begin_frame_pipe_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: exporter::FramePipeExportConfig,
+) -> Result<bool, String> {
+    let _ = performance::set_process_priority(&config.priority);
+    let mut guard = state
+        .active_export
+        .lock()
+        .map_err(|_| "导出状态锁异常".to_string())?;
+    if guard.is_some() {
+        return Err("已有正在进行的导出任务".to_string());
+    }
+    let detected = state
+        .detected_encoder
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "CPU libx264".to_string());
+    let job = exporter::begin_frame_pipe_export(&app, &config, &detected)?;
+    *guard = Some(job);
+    Ok(true)
+}
+
+#[tauri::command]
+fn push_export_frame(state: State<'_, AppState>, rgba_base64: String) -> Result<(), String> {
+    let mut guard = state
+        .active_export
+        .lock()
+        .map_err(|_| "导出状态锁异常".to_string())?;
+    let job = guard
+        .as_mut()
+        .ok_or_else(|| "当前没有活跃的导出任务".to_string())?;
+    exporter::push_export_frame(job, &rgba_base64)
+}
+
+#[tauri::command]
+fn finish_frame_pipe_export(state: State<'_, AppState>) -> Result<String, String> {
+    let mut guard = state
+        .active_export
+        .lock()
+        .map_err(|_| "导出状态锁异常".to_string())?;
+    let job = guard
+        .take()
+        .ok_or_else(|| "当前没有活跃的导出任务".to_string())?;
+    exporter::finish_frame_pipe_export(job)
+}
+
+#[tauri::command]
+fn export_audio_m4a(
     app: AppHandle,
     source_path: String,
     segments: Vec<exporter::ExportSegmentInput>,
-    format: String,
-    codec: String,
-    resolution: String,
-    fps: u32,
-    quality: String,
-    encoder: String,
     threads: u32,
     priority: String,
 ) -> Result<String, String> {
     let _ = performance::set_process_priority(&priority);
-    exporter::run_ffmpeg_export(
-        &app,
-        &source_path,
-        &segments,
-        &format,
-        &codec,
-        &resolution,
-        fps,
-        &quality,
-        &encoder,
-        threads,
-    )
+    exporter::run_ffmpeg_audio_export(&app, &source_path, &segments, threads)
+}
+
+#[tauri::command]
+fn start_mcp_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<mcp_server::McpServerStatus, String> {
+    let mut guard = state
+        .mcp_server
+        .lock()
+        .map_err(|_| "MCP 状态锁异常".to_string())?;
+    if guard.is_none() {
+        let srv = mcp_server::McpServerHandle::start(app)?;
+        *guard = Some(srv);
+    }
+    Ok(mcp_server::McpServerStatus {
+        running: true,
+        endpoint: format!("http://{}/mcp", mcp_server::MCP_BIND_ADDR),
+    })
+}
+
+#[tauri::command]
+fn stop_mcp_server(state: State<'_, AppState>) -> Result<mcp_server::McpServerStatus, String> {
+    let mut guard = state
+        .mcp_server
+        .lock()
+        .map_err(|_| "MCP 状态锁异常".to_string())?;
+    if let Some(srv) = guard.take() {
+        srv.stop();
+    }
+    Ok(mcp_server::McpServerStatus {
+        running: false,
+        endpoint: format!("http://{}/mcp", mcp_server::MCP_BIND_ADDR),
+    })
+}
+
+#[tauri::command]
+fn get_mcp_status(state: State<'_, AppState>) -> mcp_server::McpServerStatus {
+    let running = state
+        .mcp_server
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    mcp_server::McpServerStatus {
+        running,
+        endpoint: format!("http://{}/mcp", mcp_server::MCP_BIND_ADDR),
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -155,10 +296,16 @@ pub fn run() {
         .manage(AppState {
             detected_encoder: Mutex::new(encoder),
             active_recording: Mutex::new(None),
+            active_export: Mutex::new(None),
+            mcp_server: Mutex::new(None),
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { .. } = event {
                 let app = window.app_handle();
+                if window.label() == "area-picker" {
+                    let _ = window.hide();
+                    return;
+                }
                 let other_label = if window.label() == "recorder" {
                     "editor"
                 } else {
@@ -174,35 +321,48 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            // Position floating desktop recording island at bottom-center of primary monitor
-            // and exclude it from Windows 11 screen capture immediately on startup.
             if let Some(recorder) = app.get_webview_window("recorder") {
                 let _ = window_affinity::set_window_capture_exclusion(&recorder, true);
                 if let Ok(Some(monitor)) = recorder.primary_monitor() {
                     let size = monitor.size();
                     let pos = monitor.position();
                     let scale = monitor.scale_factor();
-                    let win_w = (700.0 * scale) as i32;
-                    let win_h = (84.0 * scale) as i32;
+                    let win_w = (840.0 * scale) as i32;
+                    let win_h = (90.0 * scale) as i32;
                     let target_x = pos.x + (size.width as i32 - win_w) / 2;
                     let target_y = pos.y + size.height as i32 - win_h - (68.0 * scale) as i32;
                     let _ = recorder.set_position(PhysicalPosition::new(target_x, target_y));
                 }
             }
+            if let Some(picker) = app.get_webview_window("area-picker") {
+                let _ = window_affinity::set_window_capture_exclusion(&picker, true);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_capture_sources,
+            list_audio_devices,
             set_exclude_from_capture,
+            open_area_picker,
+            confirm_area_selection,
+            cancel_area_selection,
             start_native_recording,
             stop_native_recording,
+            save_sidecar_webcam,
+            extract_audio_for_asr,
             list_recent_recordings,
             load_recording_pointer_events,
             open_editor_window,
             show_recorder_island,
             apply_performance_policy,
             get_system_resources,
-            export_project_ffmpeg,
+            begin_frame_pipe_export,
+            push_export_frame,
+            finish_frame_pipe_export,
+            export_audio_m4a,
+            start_mcp_server,
+            stop_mcp_server,
+            get_mcp_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DogSC Windows application");

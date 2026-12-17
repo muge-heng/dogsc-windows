@@ -1201,3 +1201,62 @@ html.transparent-window #root {
 .empty-hub-footer-link:hover {
   color: var(--text-secondary);
 }
+
+
+/* ===== v3.0.0 Fullscreen Transparent Desktop Area Picker ===== */
+.area-picker-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(16, 16, 15, 0.34);
+  cursor: crosshair;
+  user-select: none;
+}
+
+.area-picker-hint {
+  position: fixed;
+  top: 28px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: rgba(24, 24, 23, 0.88);
+  color: #f4f4f1;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+.area-selection-box {
+  position: fixed;
+  border: 2px solid var(--accent);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 0 0 9999px rgba(16, 16, 15, 0.38);
+  pointer-events: none;
+}
+
+.area-size-badge {
+  position: absolute;
+  top: -28px;
+  left: 0;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.area-picker-toolbar {
+  position: fixed;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 11px;
+  background: rgba(250, 250, 249, 0.96);
+  border: 1px solid rgba(28, 28, 27, 0.14);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22);
+  z-index: 50;
+}

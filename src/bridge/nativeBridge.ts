@@ -1,5 +1,4 @@
 import type {
-  ExportRequest,
   PerformanceConfig,
   PointerEventRecord,
   RecordingSegment,
@@ -24,25 +23,70 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 export interface CaptureSourceItem {
   id: string;
   name: string;
-  kind: 'display' | 'window';
+  kind: 'display' | 'window' | 'area';
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  monitorIndex?: number;
+}
+
+export interface AudioDeviceInfo {
+  id: string;
+  name: string;
+  kind: 'mic' | 'system';
+}
+
+export interface SelectedAreaPayload {
   x: number;
   y: number;
   width: number;
   height: number;
 }
 
+export interface NativeRecordingOptions {
+  source: CaptureSourceItem;
+  fps: number;
+  encoder: string;
+  recordSystemAudio: boolean;
+  recordMic: boolean;
+  micDeviceName: string | null;
+}
+
 export interface FinishedRecordingPayload {
   name: string;
   videoPath: string;
+  webcamPath?: string | null;
   duration: number;
+  hasAudio: boolean;
   pointerEvents: PointerEventRecord[];
 }
 
 export interface RecentRecordingItem {
   name: string;
   videoPath: string;
+  webcamPath?: string | null;
   sizeMb: number;
   createdTs: number;
+}
+
+export interface FramePipeExportConfig {
+  projectName: string;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  quality: string;
+  encoder: string;
+  threads: number;
+  priority: string;
+  sourceAudioPath: string | null;
+  segments: { sourceStart: number; sourceDuration: number; playbackRate: number }[];
+}
+
+export interface McpServerStatus {
+  running: boolean;
+  endpoint: string;
 }
 
 export async function convertLocalVideoSrc(videoPath: string): Promise<string> {
@@ -70,20 +114,55 @@ export async function listCaptureSources(): Promise<CaptureSourceItem[]> {
       y: 0,
       width: 1920,
       height: 1080,
+      monitorIndex: 1,
     },
   ];
 }
 
-export async function startNativeRecording(
-  source: CaptureSourceItem,
-  fps: number,
-  encoder: string
-): Promise<boolean> {
-  return tauriInvoke<boolean>('start_native_recording', { source, fps, encoder });
+export async function listAudioDevices(): Promise<AudioDeviceInfo[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<AudioDeviceInfo[]>('list_audio_devices');
+  } catch {
+    return [];
+  }
+}
+
+export async function openAreaPicker(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await tauriInvoke('open_area_picker');
+  }
+}
+
+export async function confirmAreaSelection(area: SelectedAreaPayload): Promise<void> {
+  if (isTauriEnvironment()) {
+    await tauriInvoke('confirm_area_selection', { area });
+  }
+}
+
+export async function cancelAreaSelection(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await tauriInvoke('cancel_area_selection');
+  }
+}
+
+export async function startNativeRecording(options: NativeRecordingOptions): Promise<boolean> {
+  return tauriInvoke<boolean>('start_native_recording', { options });
 }
 
 export async function stopNativeRecording(): Promise<FinishedRecordingPayload> {
   return tauriInvoke<FinishedRecordingPayload>('stop_native_recording');
+}
+
+export async function saveSidecarWebcam(
+  videoPath: string,
+  base64Webm: string
+): Promise<string> {
+  return tauriInvoke<string>('save_sidecar_webcam', { videoPath, base64Webm });
+}
+
+export async function extractAudioForAsr(videoPath: string): Promise<string> {
+  return tauriInvoke<string>('extract_audio_for_asr', { videoPath });
 }
 
 export async function listRecentRecordings(): Promise<RecentRecordingItem[]> {
@@ -199,48 +278,62 @@ export async function pollSystemResources(
     }
   }
 
-  const perfMem = (
-    performance as unknown as {
-      memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
-    }
-  ).memory;
-  const usedMb = perfMem ? Math.round(perfMem.usedJSHeapSize / (1024 * 1024)) : 96;
-  const totalMb = perfMem ? Math.round(perfMem.jsHeapSizeLimit / (1024 * 1024)) : 16384;
   return {
-    cpuUsagePercent: isIdleThrottled ? 0.8 : Math.min(24, Math.round(previewFps * 0.25 + 2)),
-    memoryUsedMb: usedMb,
-    memoryTotalMb: totalMb,
+    cpuUsagePercent: isIdleThrottled ? 0.6 : Math.min(24, Math.round(previewFps * 0.25 + 2)),
+    memoryUsedMb: 96,
+    memoryTotalMb: 16384,
     previewFps,
     droppedFrames,
-    activeEncoder: encoderPref === 'auto' ? 'Native FFmpeg' : encoderPref.toUpperCase(),
+    activeEncoder: encoderPref === 'auto' ? 'WGC + FFmpeg' : encoderPref.toUpperCase(),
     isIdleThrottled,
     isNativeTauri: false,
   };
 }
 
-export async function runNativeFfmpegExport(
+export async function beginFramePipeExport(config: FramePipeExportConfig): Promise<boolean> {
+  return tauriInvoke<boolean>('begin_frame_pipe_export', { config });
+}
+
+export async function pushExportFrame(rgbaBase64: string): Promise<void> {
+  await tauriInvoke('push_export_frame', { rgbaBase64 });
+}
+
+export async function finishFramePipeExport(): Promise<string> {
+  return tauriInvoke<string>('finish_frame_pipe_export');
+}
+
+export async function exportAudioM4a(
   sourcePath: string,
   segments: RecordingSegment[],
-  request: ExportRequest,
-  perf: PerformanceConfig,
-  onProgress: (pct: number, status: string) => void
-): Promise<{ outputPath: string }> {
-  if (!isTauriEnvironment()) {
-    throw new Error('NOT_TAURI');
-  }
-  onProgress(10, '正在启动 Windows 硬件编码管线...');
-  const outputPath = await tauriInvoke<string>('export_project_ffmpeg', {
+  perf: PerformanceConfig
+): Promise<string> {
+  return tauriInvoke<string>('export_audio_m4a', {
     sourcePath,
-    segments,
-    format: request.format,
-    codec: request.codec,
-    resolution: request.resolution,
-    fps: request.fps,
-    quality: request.quality,
-    encoder: request.encoder,
+    segments: segments.map((s) => ({
+      sourceStart: s.sourceStart,
+      sourceDuration: s.sourceDuration,
+      playbackRate: s.playbackRate,
+    })),
     threads: perf.exportThreads,
     priority: perf.exportPriority,
   });
-  onProgress(100, '导出完成');
-  return { outputPath };
+}
+
+export async function startMcpServer(): Promise<McpServerStatus> {
+  return tauriInvoke<McpServerStatus>('start_mcp_server');
+}
+
+export async function stopMcpServer(): Promise<McpServerStatus> {
+  return tauriInvoke<McpServerStatus>('stop_mcp_server');
+}
+
+export async function getMcpStatus(): Promise<McpServerStatus> {
+  if (!isTauriEnvironment()) {
+    return { running: false, endpoint: 'http://127.0.0.1:41739/mcp' };
+  }
+  try {
+    return await tauriInvoke<McpServerStatus>('get_mcp_status');
+  } catch {
+    return { running: false, endpoint: 'http://127.0.0.1:41739/mcp' };
+  }
 }

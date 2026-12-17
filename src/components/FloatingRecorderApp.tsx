@@ -1,25 +1,52 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   closeCurrentWindow,
+  isTauriEnvironment,
+  listAudioDevices,
   listCaptureSources,
+  openAreaPicker,
   openEditorWindow,
+  saveSidecarWebcam,
   setWindowExcludeFromCapture,
   startDraggingCurrentWindow,
   startNativeRecording,
   stopNativeRecording,
+  type AudioDeviceInfo,
   type CaptureSourceItem,
+  type SelectedAreaPayload,
 } from '../bridge/nativeBridge';
 import { IconClose, IconFolder, IconRecord } from './Icons';
 
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, Array.from(slice));
+  }
+  return btoa(binary);
+}
+
 export const FloatingRecorderApp: React.FC = () => {
   const [sources, setSources] = useState<CaptureSourceItem[]>([]);
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
+  const [customArea, setCustomArea] = useState<CaptureSourceItem | null>(null);
+
   const [fps, setFps] = useState<30 | 60>(60);
-  const [countdown, setCountdown] = useState(false);
-  const [status, setStatus] = useState<'idle' | 'counting' | 'recording' | 'saving'>('idle');
-  const [countVal, setCountVal] = useState(3);
+  const [recordSystemAudio, setRecordSystemAudio] = useState(true);
+  const [recordMic, setRecordMic] = useState(false);
+  const [recordWebcam, setRecordWebcam] = useState(false);
+
+  const [status, setStatus] = useState<'idle' | 'recording' | 'saving'>('idle');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const camRecorderRef = useRef<MediaRecorder | null>(null);
+  const camChunksRef = useRef<Blob[]>([]);
+  const camStreamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.add('transparent-window');
@@ -30,6 +57,37 @@ export const FloatingRecorderApp: React.FC = () => {
       setSources(list);
       if (list.length > 0) setSelectedId(list[0].id);
     });
+    listAudioDevices().then(setAudioDevices);
+
+    if (!isTauriEnvironment()) return;
+    let unlisten: (() => void) | null = null;
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<SelectedAreaPayload>('area-selected', (event) => {
+          const a = event.payload;
+          if (!a || a.width < 32 || a.height < 32) return;
+          const areaItem: CaptureSourceItem = {
+            id: 'custom-area',
+            name: `自定义区域 (${a.width}x${a.height})`,
+            kind: 'area',
+            x: a.x,
+            y: a.y,
+            width: a.width,
+            height: a.height,
+            monitorIndex: 1,
+          };
+          setCustomArea(areaItem);
+          setSelectedId('custom-area');
+        })
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      if (unlisten) unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -41,44 +99,91 @@ export const FloatingRecorderApp: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [status]);
 
-  const activeSource = sources.find((s) => s.id === selectedId) ?? sources[0];
+  const allSources = customArea ? [customArea, ...sources] : sources;
+  const activeSource = allSources.find((s) => s.id === selectedId) ?? allSources[0];
+  const defaultMicName = audioDevices.find((d) => d.kind === 'mic')?.name ?? null;
 
-  const beginCapture = async () => {
-    if (!activeSource) return;
-    setErrorMsg(null);
+  const startWebcamCaptureIfEnabled = async () => {
+    if (!recordWebcam) return;
     try {
-      await startNativeRecording(activeSource, fps, 'auto');
-      setElapsedSec(0);
-      setStatus('recording');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '无法启动原生录制');
-      setStatus('idle');
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 640 }, frameRate: { ideal: 30 } },
+        audio: false,
+      });
+      camStreamRef.current = stream;
+      camChunksRef.current = [];
+      const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+        ? 'video/webm;codecs=vp9'
+        : 'video/webm';
+      const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 2_500_000 });
+      rec.ondataavailable = (e) => {
+        if (e.data.size > 0) camChunksRef.current.push(e.data);
+      };
+      rec.start(500);
+      camRecorderRef.current = rec;
+    } catch {
+      setErrorMsg('无法访问摄像头，本次仅录制屏幕');
     }
   };
 
-  const handleStart = () => {
-    if (!countdown) {
-      void beginCapture();
-      return;
+  const stopWebcamCapture = async (): Promise<Blob | null> => {
+    const rec = camRecorderRef.current;
+    const stream = camStreamRef.current;
+    camRecorderRef.current = null;
+    camStreamRef.current = null;
+    if (!rec) {
+      stream?.getTracks().forEach((t) => t.stop());
+      return null;
     }
-    setStatus('counting');
-    setCountVal(3);
-    let c = 3;
-    const iv = window.setInterval(() => {
-      c -= 1;
-      if (c <= 0) {
-        window.clearInterval(iv);
-        void beginCapture();
-      } else {
-        setCountVal(c);
-      }
-    }, 800);
+    const blob = await new Promise<Blob>((resolve) => {
+      rec.onstop = () => resolve(new Blob(camChunksRef.current, { type: rec.mimeType || 'video/webm' }));
+      if (rec.state !== 'inactive') rec.stop();
+      else resolve(new Blob(camChunksRef.current, { type: 'video/webm' }));
+    });
+    stream?.getTracks().forEach((t) => t.stop());
+    return blob.size > 0 ? blob : null;
+  };
+
+  const handleStart = async () => {
+    if (!activeSource) return;
+    setErrorMsg(null);
+    try {
+      await startWebcamCaptureIfEnabled();
+      await startNativeRecording({
+        source: activeSource,
+        fps,
+        encoder: 'auto',
+        recordSystemAudio,
+        recordMic,
+        micDeviceName: defaultMicName,
+      });
+      setElapsedSec(0);
+      setStatus('recording');
+    } catch (err) {
+      await stopWebcamCapture();
+      setErrorMsg(err instanceof Error ? err.message : '无法启动 WGC 原生录制');
+      setStatus('idle');
+    }
   };
 
   const handleStop = async () => {
     setStatus('saving');
     try {
-      const payload = await stopNativeRecording();
+      const [payload, camBlob] = await Promise.all([
+        stopNativeRecording(),
+        stopWebcamCapture(),
+      ]);
+
+      if (camBlob && payload.videoPath) {
+        try {
+          const b64 = await blobToBase64(camBlob);
+          const camPath = await saveSidecarWebcam(payload.videoPath, b64);
+          payload.webcamPath = camPath;
+        } catch {
+          // ignore webcam save failure
+        }
+      }
+
       setStatus('idle');
       await openEditorWindow(payload);
     } catch (err) {
@@ -113,30 +218,65 @@ export const FloatingRecorderApp: React.FC = () => {
               {elapsedSec.toFixed(1)}s
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
-              {activeSource?.name ?? '桌面'} · {fps} FPS · 防录屏已开启
+              WGC · {activeSource?.name ?? '桌面'} · {fps} FPS
+              {recordSystemAudio ? ' · 系统音' : ''}
+              {recordMic ? ' · 麦克风' : ''}
+              {recordWebcam ? ' · 摄像头' : ''}
             </span>
-            <button className="rec-start-btn" onClick={handleStop}>
+            <button className="rec-start-btn" onClick={() => void handleStop()}>
               停止并剪辑
             </button>
           </>
         ) : status === 'saving' ? (
-          <div style={{ padding: '0 16px', fontWeight: 500 }}>正在封装 MP4 与鼠标轨迹...</div>
-        ) : status === 'counting' ? (
-          <div style={{ padding: '0 22px', fontWeight: 600 }}>倒计时 {countVal} ...</div>
+          <div style={{ padding: '0 18px', fontWeight: 500 }}>
+            正在混流 WASAPI 音轨并封装 MP4...
+          </div>
         ) : (
           <>
             <select
               className="island-select"
               value={selectedId}
               onChange={(e) => setSelectedId(e.target.value)}
-              title="选择录制的显示器或应用窗口"
+              title="选择 WGC 采集的显示器、窗口或自定义区域"
             >
-              {sources.map((s) => (
+              {allSources.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.kind === 'window' ? `窗口 · ${s.name}` : s.name}
                 </option>
               ))}
             </select>
+
+            <button
+              className={`chip-btn ${selectedId === 'custom-area' ? 'active' : ''}`}
+              onClick={() => void openAreaPicker()}
+              title="在桌面上拖拽框选自定义录制区域"
+            >
+              框选区域
+            </button>
+
+            <button
+              className={`chip-btn ${recordSystemAudio ? 'active' : ''}`}
+              onClick={() => setRecordSystemAudio((v) => !v)}
+              title="WASAPI 系统内录"
+            >
+              系统音
+            </button>
+
+            <button
+              className={`chip-btn ${recordMic ? 'active' : ''}`}
+              onClick={() => setRecordMic((v) => !v)}
+              title="录制麦克风人声"
+            >
+              麦克风
+            </button>
+
+            <button
+              className={`chip-btn ${recordWebcam ? 'active' : ''}`}
+              onClick={() => setRecordWebcam((v) => !v)}
+              title="同步录制真实摄像头画中画"
+            >
+              摄像头
+            </button>
 
             <button
               className={`chip-btn tabular ${fps === 60 ? 'active' : ''}`}
@@ -146,14 +286,7 @@ export const FloatingRecorderApp: React.FC = () => {
               {fps} FPS
             </button>
 
-            <button
-              className={`chip-btn ${countdown ? 'active' : ''}`}
-              onClick={() => setCountdown((v) => !v)}
-            >
-              倒计时
-            </button>
-
-            <button className="rec-start-btn" onClick={handleStart}>
+            <button className="rec-start-btn" onClick={() => void handleStart()}>
               <IconRecord size={14} />
               <span>开始录制</span>
             </button>
@@ -166,7 +299,6 @@ export const FloatingRecorderApp: React.FC = () => {
               title="打开项目与编辑器"
             >
               <IconFolder size={14} />
-              <span>编辑器</span>
             </button>
 
             <button

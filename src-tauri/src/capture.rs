@@ -1,10 +1,12 @@
+use crate::audio_capture::AudioCaptureHandle;
 use crate::pointer_hook::{GlobalPointerRecorder, NativePointerEvent};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
 #[cfg(target_os = "windows")]
@@ -15,11 +17,27 @@ use std::os::windows::process::CommandExt;
 pub struct CaptureSourceItem {
     pub id: String,
     pub name: String,
-    pub kind: String, // "display" | "window"
+    pub kind: String, // "display" | "window" | "area"
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[serde(default)]
+    pub monitor_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingOptions {
+    pub source: CaptureSourceItem,
+    pub fps: u32,
+    pub encoder: String,
+    #[serde(default)]
+    pub record_system_audio: bool,
+    #[serde(default)]
+    pub record_mic: bool,
+    #[serde(default)]
+    pub mic_device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,7 +45,9 @@ pub struct CaptureSourceItem {
 pub struct FinishedRecordingPayload {
     pub name: String,
     pub video_path: String,
+    pub webcam_path: Option<String>,
     pub duration: f64,
+    pub has_audio: bool,
     pub pointer_events: Vec<NativePointerEvent>,
 }
 
@@ -36,14 +56,86 @@ pub struct FinishedRecordingPayload {
 pub struct RecentRecordingItem {
     pub name: String,
     pub video_path: String,
+    pub webcam_path: Option<String>,
     pub size_mb: f64,
     pub created_ts: u64,
 }
 
+#[cfg(target_os = "windows")]
+struct WgcPipeFlags {
+    ffmpeg_stdin: ChildStdin,
+    crop: Option<(u32, u32, u32, u32)>, // (start_x, start_y, end_x, end_y)
+    min_frame_interval: Duration,
+}
+
+#[cfg(target_os = "windows")]
+struct WgcPipeHandler {
+    stdin: Option<ChildStdin>,
+    crop: Option<(u32, u32, u32, u32)>,
+    min_frame_interval: Duration,
+    last_written: Option<Instant>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(target_os = "windows")]
+impl windows_capture::capture::GraphicsCaptureApiHandler for WgcPipeHandler {
+    type Flags = WgcPipeFlags;
+    type Error = String;
+
+    fn new(ctx: windows_capture::capture::Context<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            stdin: Some(ctx.flags.ffmpeg_stdin),
+            crop: ctx.flags.crop,
+            min_frame_interval: ctx.flags.min_frame_interval,
+            last_written: None,
+            scratch: Vec::with_capacity(1920 * 1080 * 4),
+        })
+    }
+
+    fn on_frame_arrived(
+        &mut self,
+        frame: &mut windows_capture::frame::Frame,
+        capture_control: windows_capture::graphics_capture_api::InternalCaptureControl,
+    ) -> Result<(), Self::Error> {
+        let now = Instant::now();
+        if let Some(last) = self.last_written {
+            if now.duration_since(last) < self.min_frame_interval {
+                return Ok(());
+            }
+        }
+        self.last_written = Some(now);
+
+        let fb = if let Some((sx, sy, ex, ey)) = self.crop {
+            frame.buffer_crop(sx, sy, ex, ey)
+        } else {
+            frame.buffer()
+        }
+        .map_err(|e| format!("WGC 帧读取失败: {}", e))?;
+
+        let raw_bytes = fb.as_nopadding_buffer(&mut self.scratch);
+        if let Some(ref mut stdin) = self.stdin {
+            if stdin.write_all(raw_bytes).is_err() {
+                capture_control.stop();
+            }
+        }
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        self.stdin.take();
+        Ok(())
+    }
+}
+
 pub struct ActiveRecordingSession {
-    child: Child,
+    #[cfg(target_os = "windows")]
+    wgc_control: Option<windows_capture::capture::CaptureControl<WgcPipeHandler, String>>,
+    ffmpeg_child: Child,
+    audio_handle: AudioCaptureHandle,
     pointer_recorder: GlobalPointerRecorder,
-    output_path: PathBuf,
+    ffmpeg_path: PathBuf,
+    raw_video_path: PathBuf,
+    final_output_path: PathBuf,
     display_name: String,
     started_at: Instant,
 }
@@ -128,6 +220,7 @@ pub fn enumerate_capture_sources() -> Vec<CaptureSourceItem> {
                     y: r.top,
                     width: w,
                     height: h,
+                    monitor_index: idx,
                 });
             }
             BOOL(1)
@@ -142,14 +235,13 @@ pub fn enumerate_capture_sources() -> Vec<CaptureSourceItem> {
             );
         }
 
-        // Also enumerate top-level visible desktop windows (up to 15)
         let mut windows_list: Vec<CaptureSourceItem> = Vec::new();
         unsafe extern "system" fn win_cb(
             hwnd: windows::Win32::Foundation::HWND,
             lparam: LPARAM,
         ) -> BOOL {
             let list = &mut *(lparam.0 as *mut Vec<CaptureSourceItem>);
-            if list.len() >= 15 {
+            if list.len() >= 18 {
                 return BOOL(0);
             }
             if !IsWindowVisible(hwnd).as_bool() {
@@ -185,6 +277,7 @@ pub fn enumerate_capture_sources() -> Vec<CaptureSourceItem> {
                         y: rect.top,
                         width: w,
                         height: h,
+                        monitor_index: 1,
                     });
                 }
             }
@@ -208,6 +301,7 @@ pub fn enumerate_capture_sources() -> Vec<CaptureSourceItem> {
                 y: 0,
                 width: 1920,
                 height: 1080,
+                monitor_index: 1,
             });
         }
         sources
@@ -223,15 +317,14 @@ pub fn enumerate_capture_sources() -> Vec<CaptureSourceItem> {
             y: 0,
             width: 1920,
             height: 1080,
+            monitor_index: 1,
         }]
     }
 }
 
 pub fn start_native_capture(
     app: &AppHandle,
-    source: &CaptureSourceItem,
-    fps: u32,
-    encoder_pref: &str,
+    opts: &RecordingOptions,
     detected_encoder: &str,
 ) -> Result<ActiveRecordingSession, String> {
     let ffmpeg = resolve_ffmpeg_binary(app);
@@ -241,9 +334,12 @@ pub fn start_native_capture(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let base_name = format!("DogSC_{}", ts);
-    let output_path = rec_dir.join(format!("{}.mp4", base_name));
+    let raw_video_path = rec_dir.join(format!("{}_video_tmp.mp4", base_name));
+    let final_output_path = rec_dir.join(format!("{}.mp4", base_name));
+    let sys_wav_path = rec_dir.join(format!("{}_sys_tmp.wav", base_name));
+    let mic_wav_path = rec_dir.join(format!("{}_mic_tmp.wav", base_name));
 
-    let chosen_vcodec = match encoder_pref {
+    let chosen_vcodec = match opts.encoder.as_str() {
         "nvenc" => "h264_nvenc",
         "qsv" => "h264_qsv",
         "amf" => "h264_amf",
@@ -261,9 +357,42 @@ pub fn start_native_capture(
         }
     };
 
-    // Ensure even dimensions for H.264 compatibility
-    let even_w = (source.width.max(320) / 2) * 2;
-    let even_h = (source.height.max(240) / 2) * 2;
+    let fps = opts.fps.clamp(15, 60);
+    let src = &opts.source;
+
+    // Determine exact pixel dimensions for rawvideo pipe
+    #[cfg(target_os = "windows")]
+    let (pipe_w, pipe_h, crop_rect) = if src.kind == "area" {
+        let mon = windows_capture::monitor::Monitor::primary()
+            .map_err(|e| format!("无法获取主显示器: {}", e))?;
+        let mw = mon.width().unwrap_or(1920);
+        let mh = mon.height().unwrap_or(1080);
+        let sx = (src.x.max(0) as u32).min(mw.saturating_sub(64));
+        let sy = (src.y.max(0) as u32).min(mh.saturating_sub(64));
+        let ex = (sx + src.width.max(64) as u32).min(mw);
+        let ey = (sy + src.height.max(64) as u32).min(mh);
+        let cw = ((ex - sx) / 2) * 2;
+        let ch = ((ey - sy) / 2) * 2;
+        (cw.max(64), ch.max(64), Some((sx, sy, sx + cw.max(64), sy + ch.max(64))))
+    } else if src.kind == "window" {
+        let win = windows_capture::window::Window::from_name(&src.name)
+            .or_else(|_| windows_capture::window::Window::from_contains_name(&src.name))
+            .map_err(|e| format!("无法定位窗口「{}」: {}", src.name, e))?;
+        let ww = win.width().unwrap_or(src.width).max(64) as u32;
+        let wh = win.height().unwrap_or(src.height).max(64) as u32;
+        (ww, wh, None)
+    } else {
+        let idx = src.monitor_index.max(1);
+        let mon = windows_capture::monitor::Monitor::from_index(idx)
+            .or_else(|_| windows_capture::monitor::Monitor::primary())
+            .map_err(|e| format!("无法定位显示器: {}", e))?;
+        let mw = mon.width().unwrap_or(src.width.max(640) as u32);
+        let mh = mon.height().unwrap_or(src.height.max(480) as u32);
+        (mw, mh, None)
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let (pipe_w, pipe_h) = (src.width.max(640) as u32, src.height.max(480) as u32);
 
     let mut cmd = Command::new(&ffmpeg);
     cmd.stdin(Stdio::piped())
@@ -272,36 +401,21 @@ pub fn start_native_capture(
 
     #[cfg(target_os = "windows")]
     {
-        // CREATE_NO_WINDOW (0x08000000) so no console flashes on Windows 11
         cmd.creation_flags(0x08000000);
     }
 
     cmd.args([
         "-y",
         "-f",
-        "gdigrab",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-video_size",
+        &format!("{}x{}", pipe_w, pipe_h),
         "-framerate",
-        &fps.clamp(15, 60).to_string(),
-        "-draw_mouse",
-        "0",
-    ]);
-
-    if source.kind == "window" {
-        cmd.args(["-i", &format!("title={}", source.name)]);
-    } else {
-        cmd.args([
-            "-offset_x",
-            &source.x.to_string(),
-            "-offset_y",
-            &source.y.to_string(),
-            "-video_size",
-            &format!("{}x{}", even_w, even_h),
-            "-i",
-            "desktop",
-        ]);
-    }
-
-    cmd.args([
+        &fps.to_string(),
+        "-i",
+        "pipe:0",
         "-vf",
         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v",
@@ -316,23 +430,104 @@ pub fn start_native_capture(
         cmd.args(["-preset", "p4", "-cq", "22"]);
     }
 
-    cmd.args(["-movflags", "+faststart", output_path.to_str().unwrap_or("out.mp4")]);
+    cmd.args([
+        "-movflags",
+        "+faststart",
+        raw_video_path.to_str().unwrap_or("tmp.mp4"),
+    ]);
 
-    let child = cmd.spawn().map_err(|e| {
-        format!(
-            "无法启动原生录制引擎 ({}): {}",
-            ffmpeg.display(),
-            e
-        )
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动原生编码器 ({}): {}", ffmpeg.display(), e))?;
 
+    #[cfg(target_os = "windows")]
+    let wgc_control = {
+        use windows_capture::capture::GraphicsCaptureApiHandler;
+        use windows_capture::monitor::Monitor;
+        use windows_capture::settings::{
+            ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+            MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        };
+        use windows_capture::window::Window;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法建立 FFmpeg 帧管道".to_string())?;
+        let min_interval = Duration::from_micros((1_000_000 / fps as u64).saturating_sub(1500));
+        let flags = WgcPipeFlags {
+            ffmpeg_stdin: stdin,
+            crop: crop_rect,
+            min_frame_interval: min_interval,
+        };
+
+        let update_setting = MinimumUpdateIntervalSettings::Custom(min_interval);
+
+        if src.kind == "window" {
+            let win = Window::from_name(&src.name)
+                .or_else(|_| Window::from_contains_name(&src.name))
+                .map_err(|e| format!("WGC 无法捕获窗口「{}」: {}", src.name, e))?;
+            let settings = Settings::new(
+                win,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                update_setting,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                flags,
+            );
+            Some(
+                WgcPipeHandler::start_free_threaded(settings)
+                    .map_err(|e| format!("启动 WGC 窗口采集失败: {}", e))?,
+            )
+        } else {
+            let mon = if src.kind == "area" {
+                Monitor::primary()
+            } else {
+                Monitor::from_index(src.monitor_index.max(1)).or_else(|_| Monitor::primary())
+            }
+            .map_err(|e| format!("WGC 无法定位显示器: {}", e))?;
+
+            let settings = Settings::new(
+                mon,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                update_setting,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                flags,
+            );
+            Some(
+                WgcPipeHandler::start_free_threaded(settings)
+                    .map_err(|e| format!("启动 WGC 显示器采集失败: {}", e))?,
+            )
+        }
+    };
+
+    // Start real native WASAPI system loopback & microphone audio recording in parallel
+    let audio_handle = AudioCaptureHandle::start(
+        opts.record_system_audio,
+        opts.record_mic,
+        opts.mic_device_name.clone(),
+        sys_wav_path,
+        mic_wav_path,
+    );
+
+    // Start 60Hz lock-free Win32 global pointer & click sampler normalized to exact capture bounds
     let pointer_recorder =
-        GlobalPointerRecorder::start(source.x, source.y, even_w, even_h, fps);
+        GlobalPointerRecorder::start(src.x, src.y, pipe_w as i32, pipe_h as i32, fps);
 
     Ok(ActiveRecordingSession {
-        child,
+        #[cfg(target_os = "windows")]
+        wgc_control,
+        ffmpeg_child: child,
+        audio_handle,
         pointer_recorder,
-        output_path,
+        ffmpeg_path: ffmpeg,
+        raw_video_path,
+        final_output_path,
         display_name: base_name,
         started_at: Instant::now(),
     })
@@ -344,30 +539,174 @@ pub fn stop_native_capture(
     let duration = session.started_at.elapsed().as_secs_f64().max(0.5);
     let pointer_events = session.pointer_recorder.stop();
 
-    // Send 'q' to FFmpeg stdin so MP4 moov atom finalizes cleanly
-    if let Some(mut stdin) = session.child.stdin.take() {
-        let _ = stdin.write_all(b"q\n");
-        let _ = stdin.flush();
+    // Stop WGC capture thread first (this drops FFmpeg stdin so FFmpeg finishes cleanly)
+    #[cfg(target_os = "windows")]
+    if let Some(ctrl) = session.wgc_control.take() {
+        let _ = ctrl.stop();
     }
 
-    let _ = session.child.wait();
+    // Stop WASAPI audio streams and flush WAV headers
+    let (sys_wav, mic_wav) = session.audio_handle.stop();
 
-    // Persist pointer_events.json next to the MP4 for future reopening
-    let json_path = session.output_path.with_extension("pointer.json");
+    // Wait for FFmpeg video encoder to finalize MP4
+    let _ = session.ffmpeg_child.wait();
+
+    if !session.raw_video_path.exists() {
+        return Err("WGC 录制视频未能生成，请检查目标显示器或窗口是否有效".into());
+    }
+
+    // Mux real WASAPI audio tracks into final MP4 with zero video re-encoding (-c:v copy)
+    let has_audio = sys_wav.is_some() || mic_wav.is_some();
+    if has_audio {
+        let mut mux = Command::new(&session.ffmpeg_path);
+        mux.stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            mux.creation_flags(0x08000000);
+        }
+
+        mux.args(["-y", "-i", session.raw_video_path.to_str().unwrap_or("")]);
+        match (&sys_wav, &mic_wav) {
+            (Some(sys), Some(mic)) => {
+                mux.args([
+                    "-i",
+                    sys.to_str().unwrap_or(""),
+                    "-i",
+                    mic.to_str().unwrap_or(""),
+                    "-filter_complex",
+                    "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=2[aout]",
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    session.final_output_path.to_str().unwrap_or(""),
+                ]);
+            }
+            (Some(audio), None) | (None, Some(audio)) => {
+                mux.args([
+                    "-i",
+                    audio.to_str().unwrap_or(""),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    session.final_output_path.to_str().unwrap_or(""),
+                ]);
+            }
+            (None, None) => {}
+        }
+
+        let ok = mux.status().map(|s| s.success()).unwrap_or(false);
+        if ok && session.final_output_path.exists() {
+            let _ = fs::remove_file(&session.raw_video_path);
+        } else {
+            let _ = fs::rename(&session.raw_video_path, &session.final_output_path);
+        }
+        if let Some(p) = sys_wav {
+            let _ = fs::remove_file(p);
+        }
+        if let Some(p) = mic_wav {
+            let _ = fs::remove_file(p);
+        }
+    } else {
+        let _ = fs::rename(&session.raw_video_path, &session.final_output_path);
+    }
+
+    // Persist pointer_events.json next to the final MP4
+    let json_path = session.final_output_path.with_extension("pointer.json");
     if let Ok(json_str) = serde_json::to_string(&pointer_events) {
         let _ = fs::write(&json_path, json_str);
     }
 
-    if !session.output_path.exists() {
-        return Err("录制文件未能生成，请检查显示器或窗口是否有效".into());
-    }
+    let webcam_candidate = session.final_output_path.with_extension("cam.webm");
+    let webcam_path = if webcam_candidate.exists() {
+        Some(webcam_candidate.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
     Ok(FinishedRecordingPayload {
         name: session.display_name,
-        video_path: session.output_path.to_string_lossy().to_string(),
+        video_path: session.final_output_path.to_string_lossy().to_string(),
+        webcam_path,
         duration: (duration * 100.0).round() / 100.0,
+        has_audio,
         pointer_events,
     })
+}
+
+pub fn save_sidecar_webcam(video_path: &str, base64_webm: &str) -> Result<String, String> {
+    let bytes = BASE64
+        .decode(base64_webm)
+        .map_err(|e| format!("摄像头数据解码失败: {}", e))?;
+    let cam_path = Path::new(video_path).with_extension("cam.webm");
+    fs::write(&cam_path, bytes).map_err(|e| format!("写入摄像头轨道失败: {}", e))?;
+    Ok(cam_path.to_string_lossy().to_string())
+}
+
+pub fn extract_audio_for_asr(app: &AppHandle, video_path: &str) -> Result<String, String> {
+    let ffmpeg = resolve_ffmpeg_binary(app);
+    let src = Path::new(video_path);
+    if !src.exists() {
+        return Err("视频文件不存在，无法提取音轨".into());
+    }
+    let tmp_mp3 = std::env::temp_dir().join(format!(
+        "dogsc_asr_{}.mp3",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+
+    let status = cmd
+        .args([
+            "-y",
+            "-i",
+            video_path,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "48k",
+            tmp_mp3.to_str().unwrap_or("asr.mp3"),
+        ])
+        .status()
+        .map_err(|e| format!("调用 FFmpeg 提取音轨失败: {}", e))?;
+
+    if !status.success() || !tmp_mp3.exists() {
+        return Err("当前视频不包含可识别的音频轨道".into());
+    }
+
+    let bytes = fs::read(&tmp_mp3).map_err(|e| format!("读取临时音轨失败: {}", e))?;
+    let _ = fs::remove_file(&tmp_mp3);
+    Ok(BASE64.encode(bytes))
 }
 
 pub fn list_recent_recordings(app: &AppHandle) -> Vec<RecentRecordingItem> {
@@ -377,6 +716,14 @@ pub fn list_recent_recordings(app: &AppHandle) -> Vec<RecentRecordingItem> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("mp4") {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Recording")
+                    .to_string();
+                if name.ends_with("_video_tmp") {
+                    continue;
+                }
                 if let Ok(meta) = entry.metadata() {
                     let size_mb = (meta.len() as f64) / (1024.0 * 1024.0);
                     let created_ts = meta
@@ -385,14 +732,16 @@ pub fn list_recent_recordings(app: &AppHandle) -> Vec<RecentRecordingItem> {
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Recording")
-                        .to_string();
+                    let cam_candidate = path.with_extension("cam.webm");
+                    let webcam_path = if cam_candidate.exists() {
+                        Some(cam_candidate.to_string_lossy().to_string())
+                    } else {
+                        None
+                    };
                     items.push(RecentRecordingItem {
                         name,
                         video_path: path.to_string_lossy().to_string(),
+                        webcam_path,
                         size_mb: (size_mb * 100.0).round() / 100.0,
                         created_ts,
                     });
