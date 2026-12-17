@@ -24,16 +24,33 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
 export interface CaptureSourceItem {
   id: string;
   name: string;
-  kind: 'display' | 'window' | 'area';
+  kind: 'display' | 'window';
+  x: number;
+  y: number;
   width: number;
   height: number;
 }
 
-export interface NativeRecordingResult {
-  videoUrl: string;
-  videoPath: string | null;
+export interface FinishedRecordingPayload {
+  name: string;
+  videoPath: string;
   duration: number;
   pointerEvents: PointerEventRecord[];
+}
+
+export interface RecentRecordingItem {
+  name: string;
+  videoPath: string;
+  sizeMb: number;
+  createdTs: number;
+}
+
+export async function convertLocalVideoSrc(videoPath: string): Promise<string> {
+  if (isTauriEnvironment()) {
+    const { convertFileSrc } = await import('@tauri-apps/api/core');
+    return convertFileSrc(videoPath);
+  }
+  return videoPath;
 }
 
 export async function listCaptureSources(): Promise<CaptureSourceItem[]> {
@@ -41,14 +58,66 @@ export async function listCaptureSources(): Promise<CaptureSourceItem[]> {
     try {
       return await tauriInvoke<CaptureSourceItem[]>('list_capture_sources');
     } catch {
-      // Fall through to default Windows display descriptor
+      // fallback
     }
   }
   return [
-    { id: 'display-primary', name: '主显示器 (1920 x 1080)', kind: 'display', width: 1920, height: 1080 },
-    { id: 'window-active', name: '选择单个应用窗口', kind: 'window', width: 1440, height: 900 },
-    { id: 'area-custom', name: '自定义框选区域', kind: 'area', width: 1280, height: 720 },
+    {
+      id: 'display-1',
+      name: '主显示器 (1920x1080)',
+      kind: 'display',
+      x: 0,
+      y: 0,
+      width: 1920,
+      height: 1080,
+    },
   ];
+}
+
+export async function startNativeRecording(
+  source: CaptureSourceItem,
+  fps: number,
+  encoder: string
+): Promise<boolean> {
+  return tauriInvoke<boolean>('start_native_recording', { source, fps, encoder });
+}
+
+export async function stopNativeRecording(): Promise<FinishedRecordingPayload> {
+  return tauriInvoke<FinishedRecordingPayload>('stop_native_recording');
+}
+
+export async function listRecentRecordings(): Promise<RecentRecordingItem[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<RecentRecordingItem[]>('list_recent_recordings');
+  } catch {
+    return [];
+  }
+}
+
+export async function loadRecordingPointerEvents(
+  videoPath: string
+): Promise<PointerEventRecord[]> {
+  if (!isTauriEnvironment()) return [];
+  try {
+    return await tauriInvoke<PointerEventRecord[]>('load_recording_pointer_events', {
+      videoPath,
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function openEditorWindow(payload?: FinishedRecordingPayload): Promise<void> {
+  if (isTauriEnvironment()) {
+    await tauriInvoke('open_editor_window', { payload: payload ?? null });
+  }
+}
+
+export async function showRecorderIsland(): Promise<void> {
+  if (isTauriEnvironment()) {
+    await tauriInvoke('show_recorder_island');
+  }
 }
 
 export async function setWindowExcludeFromCapture(exclude: boolean): Promise<boolean> {
@@ -62,6 +131,30 @@ export async function setWindowExcludeFromCapture(exclude: boolean): Promise<boo
   return false;
 }
 
+export async function minimizeCurrentWindow(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().minimize();
+}
+
+export async function toggleMaximizeCurrentWindow(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().toggleMaximize();
+}
+
+export async function closeCurrentWindow(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().close();
+}
+
+export async function startDraggingCurrentWindow(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().startDragging();
+}
+
 export async function applyNativePerformancePolicy(config: PerformanceConfig): Promise<void> {
   if (isTauriEnvironment()) {
     try {
@@ -71,7 +164,7 @@ export async function applyNativePerformancePolicy(config: PerformanceConfig): P
         captureFps: config.captureFps,
       });
     } catch {
-      // Ignore outside Windows native host
+      // Ignore outside native host
     }
   }
 }
@@ -96,7 +189,8 @@ export async function pollSystemResources(
         memoryTotalMb: Math.round(nativeStats.memory_total_mb),
         previewFps,
         droppedFrames,
-        activeEncoder: encoderPref === 'auto' ? nativeStats.detected_encoder : encoderPref.toUpperCase(),
+        activeEncoder:
+          encoderPref === 'auto' ? nativeStats.detected_encoder : encoderPref.toUpperCase(),
         isIdleThrottled,
         isNativeTauri: true,
       };
@@ -105,17 +199,20 @@ export async function pollSystemResources(
     }
   }
 
-  // WebView / Browser lightweight estimate
-  const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number } }).memory;
-  const usedMb = perfMem ? Math.round(perfMem.usedJSHeapSize / (1024 * 1024)) : 128;
+  const perfMem = (
+    performance as unknown as {
+      memory?: { usedJSHeapSize: number; jsHeapSizeLimit: number };
+    }
+  ).memory;
+  const usedMb = perfMem ? Math.round(perfMem.usedJSHeapSize / (1024 * 1024)) : 96;
   const totalMb = perfMem ? Math.round(perfMem.jsHeapSizeLimit / (1024 * 1024)) : 16384;
   return {
-    cpuUsagePercent: isIdleThrottled ? 1.2 : Math.min(28, Math.round(previewFps * 0.28 + 3)),
+    cpuUsagePercent: isIdleThrottled ? 0.8 : Math.min(24, Math.round(previewFps * 0.25 + 2)),
     memoryUsedMb: usedMb,
     memoryTotalMb: totalMb,
     previewFps,
     droppedFrames,
-    activeEncoder: encoderPref === 'auto' ? 'WebCodecs / FFmpeg' : encoderPref.toUpperCase(),
+    activeEncoder: encoderPref === 'auto' ? 'Native FFmpeg' : encoderPref.toUpperCase(),
     isIdleThrottled,
     isNativeTauri: false,
   };

@@ -44,6 +44,51 @@ function loadInitialPerformance(): PerformanceConfig {
   return applyPerformancePreset('balanced');
 }
 
+export function createEmptyProject(): ProjectState {
+  return {
+    id: 'empty-workspace',
+    name: '未命名工程',
+    sourceDuration: 0,
+    sourceVideoUrl: null,
+    sourceVideoPath: null,
+    isDemoMode: false,
+    segments: [],
+    pointerEvents: [],
+    zoomClips: [],
+    screen3DClips: [],
+    subtitles: [],
+    htmlMotions: [],
+    masks: [],
+    markers: [],
+    appearance: {
+      aspectRatio: '16:9',
+      backgroundKind: 'fluid-ocean',
+      solidColor: '#1B2838',
+      animatedBackground: true,
+      padding: 64,
+      cornerRadius: 16,
+      shadowStrength: 68,
+      mockup: 'windows11',
+      mockupTitle: 'DogSC Studio',
+      cursorStyle: 'system',
+      cursorScale: 1.3,
+      clickFeedback: true,
+      hideIdleCursor: false,
+      cameraEnabled: false,
+      cameraCorner: 'bottom-right',
+      cameraSize: 20,
+      cameraShape: 'circle',
+      cameraMirror: true,
+      audioVolume: 100,
+      voiceDucking: false,
+      openingTransition: 'gather',
+      openingDuration: 0.7,
+      subtitleVisible: true,
+      subtitleFontSize: 22,
+    },
+  };
+}
+
 let uidSeq = 100;
 export function nextUid(prefix: string): string {
   uidSeq += 1;
@@ -51,7 +96,7 @@ export function nextUid(prefix: string): string {
 }
 
 export function useEditorStore() {
-  const [project, setProject] = useState<ProjectState>(() => createDemoProject());
+  const [project, setProject] = useState<ProjectState>(() => createEmptyProject());
   const [undoStack, setUndoStack] = useState<ProjectState[]>([]);
   const [redoStack, setRedoStack] = useState<ProjectState[]>([]);
 
@@ -61,9 +106,9 @@ export function useEditorStore() {
   const [showThumbnails, setShowThumbnails] = useState(true);
   const [showWaveforms, setShowWaveforms] = useState(true);
   const [magneticSnap, setMagneticSnap] = useState(true);
-  const [timelineZoom, setTimelineZoom] = useState(46); // pixels per second
+  const [timelineZoom, setTimelineZoom] = useState(46);
 
-  const [currentTime, setCurrentTime] = useState(6.6);
+  const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [selection, setSelection] = useState<SelectionState>({ kind: 'none', id: null });
   const [copiedAppearance, setCopiedAppearance] = useState<SceneAppearance | null>(null);
@@ -149,6 +194,15 @@ export function useEditorStore() {
     [flashNotice]
   );
 
+  const loadDemoProject = useCallback(() => {
+    const demo = createDemoProject();
+    setProject(demo);
+    setCurrentTime(6.6);
+    setIsPlaying(false);
+    setSelection({ kind: 'none', id: null });
+    flashNotice('已加载示例工程');
+  }, [flashNotice]);
+
   const splitAtPlayhead = useCallback(() => {
     commitProject((prev) => ({
       ...prev,
@@ -218,6 +272,7 @@ export function useEditorStore() {
   const addManualZoomAtPlayhead = useCallback(() => {
     const id = nextUid('zoom');
     const total = getTotalOutputDuration(project.segments);
+    if (total <= 0) return;
     const clip: ZoomAnimationClip = {
       id,
       startTime: Number(Math.max(0, currentTime).toFixed(2)),
@@ -264,7 +319,7 @@ export function useEditorStore() {
   const addHtmlMotion = useCallback(
     (templateId: HTMLMotionOverlay['templateId']) => {
       const id = nextUid('motion');
-      const total = getTotalOutputDuration(project.segments);
+      const total = Math.max(4, getTotalOutputDuration(project.segments));
       const templates: Record<
         HTMLMotionOverlay['templateId'],
         Omit<HTMLMotionOverlay, 'id' | 'startTime' | 'endTime'>
@@ -277,7 +332,7 @@ export function useEditorStore() {
           scale: 100,
           opacity: 100,
           rotation: 0,
-          badgeText: '02',
+          badgeText: '01',
           titleText: '原生 HTML 动效',
           subtitleText: '直接在画布上点击文字即可修改。',
           textColor: '#1C1C1B',
@@ -293,8 +348,8 @@ export function useEditorStore() {
           opacity: 100,
           rotation: 0,
           badgeText: 'TIP',
-          titleText: '按 Ctrl+Alt+M 随时打剪辑标记',
-          subtitleText: '防录屏浮窗不进入成片',
+          titleText: '点击即可编辑提示文案',
+          subtitleText: '',
           textColor: '#FFFFFF',
           accentColor: '#C4633F',
           bgColor: '#1C1C1B',
@@ -309,7 +364,7 @@ export function useEditorStore() {
           rotation: 0,
           badgeText: 'WIN11',
           titleText: 'DogSC Studio',
-          subtitleText: 'Windows 11 高性能原生录屏与剪辑',
+          subtitleText: 'Windows 11 原生录屏与剪辑',
           textColor: '#1C1C1B',
           accentColor: '#C4633F',
           bgColor: '#FFFFFF',
@@ -357,7 +412,7 @@ export function useEditorStore() {
   const addMask = useCallback(
     (mode: 'blur' | 'spotlight') => {
       const id = nextUid('mask');
-      const total = getTotalOutputDuration(project.segments);
+      const total = Math.max(4, getTotalOutputDuration(project.segments));
       const mask: BlurSpotlightMask = {
         id,
         mode,
@@ -385,7 +440,7 @@ export function useEditorStore() {
       pointerEvents: PointerEventRecord[] = [],
       videoPath: string | null = null
     ) => {
-      const safeDur = Math.max(1, duration);
+      const safeDur = Math.max(0.5, duration);
       const segs = [
         {
           id: nextUid('seg'),
@@ -418,7 +473,11 @@ export function useEditorStore() {
       setCurrentTime(0);
       setIsPlaying(false);
       setSelection({ kind: 'none', id: null });
-      flashNotice(`已载入素材「${name}」`);
+      flashNotice(
+        zooms.length > 0
+          ? `已载入「${name}」，自动规划 ${zooms.length} 处运镜`
+          : `已载入素材「${name}」`
+      );
     },
     [commitProject, flashNotice]
   );
@@ -505,6 +564,7 @@ export function useEditorStore() {
     notice,
     flashNotice,
     updateAppearance,
+    loadDemoProject,
     splitAtPlayhead,
     deleteSelectedSegment,
     setSegmentSpeed,

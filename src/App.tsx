@@ -1,13 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applyNativePerformancePolicy,
+  convertLocalVideoSrc,
+  isTauriEnvironment,
   pollSystemResources,
+  type FinishedRecordingPayload,
 } from './bridge/nativeBridge';
 import { ExportModal } from './components/ExportModal';
 import { LeftSidebar } from './components/LeftSidebar';
 import { PerformanceModal } from './components/PerformanceModal';
 import { PreviewStage } from './components/PreviewStage';
-import { RecordingIsland } from './components/RecordingIsland';
 import { RightInspector } from './components/RightInspector';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
@@ -18,21 +20,20 @@ export const App: React.FC = () => {
   const store = useEditorStore();
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  const [showRecorder, setShowRecorder] = useState(false);
   const [showPerformance, setShowPerformance] = useState(false);
   const [showExport, setShowExport] = useState(false);
 
   const [previewFps, setPreviewFps] = useState(30);
   const [isThrottled, setIsThrottled] = useState(false);
   const [resourceStats, setResourceStats] = useState<SystemResourceStats>({
-    cpuUsagePercent: 6.4,
-    memoryUsedMb: 138,
+    cpuUsagePercent: 2.1,
+    memoryUsedMb: 112,
     memoryTotalMb: 16384,
-    previewFps: 30,
+    previewFps: 0,
     droppedFrames: 0,
     activeEncoder: 'NVENC / Auto',
-    isIdleThrottled: false,
-    isNativeTauri: false,
+    isIdleThrottled: true,
+    isNativeTauri: isTauriEnvironment(),
   });
 
   // Sync theme & reduced-motion attributes to document root
@@ -48,6 +49,56 @@ export const App: React.FC = () => {
   useEffect(() => {
     void applyNativePerformancePolicy(store.performanceConfig);
   }, [store.performanceConfig]);
+
+  // Listen for finished native recordings emitted from the independent desktop FloatingRecorderApp window
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    let unlisten: (() => void) | null = null;
+
+    import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<FinishedRecordingPayload>('load-recording', async (event) => {
+          const payload = event.payload;
+          if (!payload || !payload.videoPath) return;
+          const videoUrl = await convertLocalVideoSrc(payload.videoPath);
+          const probe = document.createElement('video');
+          probe.preload = 'metadata';
+          probe.src = videoUrl;
+          probe.onloadedmetadata = () => {
+            const dur =
+              Number.isFinite(probe.duration) && probe.duration > 0
+                ? probe.duration
+                : Math.max(0.5, payload.duration);
+            store.loadImportedMedia(
+              payload.name,
+              videoUrl,
+              dur,
+              payload.pointerEvents ?? [],
+              payload.videoPath
+            );
+          };
+          probe.onerror = () => {
+            store.loadImportedMedia(
+              payload.name,
+              videoUrl,
+              Math.max(0.5, payload.duration),
+              payload.pointerEvents ?? [],
+              payload.videoPath
+            );
+          };
+        })
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore outside Tauri runtime
+      });
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [store.loadImportedMedia]);
 
   // Poll system CPU/RAM every 1.5s when performance modal or resource HUD is visible
   useEffect(() => {
@@ -93,7 +144,9 @@ export const App: React.FC = () => {
 
       if (e.code === 'Space') {
         e.preventDefault();
-        store.setIsPlaying((p) => !p);
+        if (store.project.segments.length > 0) {
+          store.setIsPlaying((p) => !p);
+        }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) store.redo();
@@ -123,7 +176,6 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <TopBar
         store={store}
-        onOpenRecorder={() => setShowRecorder((v) => !v)}
         onOpenPerformance={() => setShowPerformance(true)}
         onOpenExport={() => setShowExport(true)}
       />
@@ -140,10 +192,6 @@ export const App: React.FC = () => {
       </main>
 
       <TimelinePanel store={store} />
-
-      {showRecorder && (
-        <RecordingIsland store={store} onClose={() => setShowRecorder(false)} />
-      )}
 
       {showPerformance && (
         <PerformanceModal

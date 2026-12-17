@@ -1,6 +1,11 @@
+use crate::capture::resolve_ffmpeg_binary;
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Command;
+use tauri::AppHandle;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +25,9 @@ fn select_video_codec(encoder: &str, codec: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_ffmpeg_export(
+    app: &AppHandle,
     source_path: &str,
     segments: &[ExportSegmentInput],
     format: &str,
@@ -35,6 +42,7 @@ pub fn run_ffmpeg_export(
         return Err("没有可导出的时间线片段".into());
     }
 
+    let ffmpeg = resolve_ffmpeg_binary(app);
     let src = PathBuf::from(source_path);
     let stem = src
         .file_stem()
@@ -51,7 +59,7 @@ pub fn run_ffmpeg_export(
 
     for (i, seg) in segments.iter().enumerate() {
         let end = seg.source_start + seg.source_duration;
-        let rate = seg.playback_rate.max(0.25).min(4.0);
+        let rate = seg.playback_rate.clamp(0.25, 4.0);
         if format == "m4a" {
             filter_parts.push(format!(
                 "[0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,atempo={:.3}[a{}]",
@@ -88,7 +96,12 @@ pub fn run_ffmpeg_export(
         )
     };
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(&ffmpeg);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x08000000);
+    }
+
     cmd.args(["-y", "-i", source_path, "-filter_complex", &filter_complex]);
 
     if threads > 0 {
@@ -116,7 +129,7 @@ pub fn run_ffmpeg_export(
 
     let status = cmd
         .status()
-        .map_err(|e| format!("无法启动 FFmpeg（请确认已将 ffmpeg.exe 加入 PATH）: {e}"))?;
+        .map_err(|e| format!("无法启动 FFmpeg ({}): {}", ffmpeg.display(), e))?;
 
     if status.success() {
         Ok(out_str)

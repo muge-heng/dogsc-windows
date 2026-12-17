@@ -1,9 +1,9 @@
 {
   "name": "dogsc-windows",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "DogSC for Windows 11 — Smooth screen capture, auto-zoom, 3D motion, and lightweight editing with controllable performance.",
+  "description": "DogSC for Windows 11 — Native desktop floating recorder, auto-zoom, 3D motion, and lightweight editing with controllable performance.",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

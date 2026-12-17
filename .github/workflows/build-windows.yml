@@ -25,6 +25,21 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
+      - name: Bundle Windows FFmpeg binary (src-tauri/bin/ffmpeg.exe)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/bin" | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\ffmpeg-essentials.zip"
+          $extractDir = "$env:RUNNER_TEMP\ffmpeg-extracted"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe not found inside downloaded archive"
+          }
+          Copy-Item -Path $ffmpegExe.FullName -Destination "src-tauri/bin/ffmpeg.exe" -Force
+          Get-Item "src-tauri/bin/ffmpeg.exe" | Format-List Name, Length
+
       - name: Install frontend dependencies & run tests
         run: |
           npm install
@@ -33,14 +48,22 @@ jobs:
       - name: Build Windows 11 NSIS Installer & Portable Binary
         run: npm run tauri:build
 
+      - name: Package Self-Contained Portable Bundle
+        shell: pwsh
+        run: |
+          $portableDir = "src-tauri/target/release/portable-bundle"
+          New-Item -ItemType Directory -Force -Path "$portableDir/bin" | Out-Null
+          Copy-Item "src-tauri/target/release/dogsc-windows.exe" "$portableDir/dogsc-windows.exe" -Force
+          Copy-Item "src-tauri/bin/ffmpeg.exe" "$portableDir/bin/ffmpeg.exe" -Force
+
       - name: Upload Windows 11 Installer (.exe)
         uses: actions/upload-artifact@v4
         with:
           name: DogSC-Windows11-x64-Installer
           path: src-tauri/target/release/bundle/nsis/*.exe
 
-      - name: Upload Standalone Portable Binary (dogsc-windows.exe)
+      - name: Upload Self-Contained Portable Bundle
         uses: actions/upload-artifact@v4
         with:
           name: DogSC-Windows11-x64-Portable
-          path: src-tauri/target/release/dogsc-windows.exe
+          path: src-tauri/target/release/portable-bundle/

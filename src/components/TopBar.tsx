@@ -1,4 +1,12 @@
 import React, { useRef } from 'react';
+import {
+  closeCurrentWindow,
+  isTauriEnvironment,
+  minimizeCurrentWindow,
+  showRecorderIsland,
+  startDraggingCurrentWindow,
+  toggleMaximizeCurrentWindow,
+} from '../bridge/nativeBridge';
 import { estimatePerformanceScore } from '../core/performance';
 import type { EditorStore } from '../store/editorStore';
 import {
@@ -14,19 +22,18 @@ import {
 
 interface TopBarProps {
   store: EditorStore;
-  onOpenRecorder: () => void;
   onOpenPerformance: () => void;
   onOpenExport: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   store,
-  onOpenRecorder,
   onOpenPerformance,
   onOpenExport,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const perfScore = estimatePerformanceScore(store.performanceConfig);
+  const isNative = isTauriEnvironment();
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -45,10 +52,28 @@ export const TopBar: React.FC<TopBarProps> = ({
     e.target.value = '';
   };
 
+  const handleRecordTrigger = () => {
+    if (isNative) {
+      void showRecorderIsland();
+    } else {
+      store.flashNotice('桌面悬浮录制岛仅在原生 Windows 11 客户端中运行');
+    }
+  };
+
   return (
-    <header className="topbar">
+    <header
+      className="topbar"
+      onMouseDown={(e) => {
+        if (isNative && e.target === e.currentTarget) {
+          void startDraggingCurrentWindow();
+        }
+      }}
+    >
       <div className="topbar-left">
-        <div className="brand-mark">
+        <div
+          className="brand-mark"
+          onMouseDown={() => isNative && void startDraggingCurrentWindow()}
+        >
           <img src="/app-icon.png" alt="DogSC" />
         </div>
         <input
@@ -77,9 +102,9 @@ export const TopBar: React.FC<TopBarProps> = ({
           <IconRedo />
         </button>
         <div className="divider-v" />
-        <button className="pill-btn record-trigger" onClick={onOpenRecorder}>
+        <button className="pill-btn record-trigger" onClick={handleRecordTrigger}>
           <IconRecord size={14} />
-          <span>新建录制</span>
+          <span>悬浮录制岛</span>
         </button>
         <button
           className="icon-btn"
@@ -117,10 +142,40 @@ export const TopBar: React.FC<TopBarProps> = ({
           {store.theme === 'light' ? <IconMoon size={15} /> : <IconSun size={15} />}
         </button>
 
-        <button className="export-btn" onClick={onOpenExport}>
+        <button
+          className="export-btn"
+          disabled={store.project.segments.length === 0}
+          onClick={onOpenExport}
+        >
           <IconExport size={14} />
           <span>导出</span>
         </button>
+
+        {isNative && (
+          <div className="win-controls">
+            <button
+              className="win-ctrl-btn"
+              onClick={() => void minimizeCurrentWindow()}
+              title="最小化"
+            >
+              &#8211;
+            </button>
+            <button
+              className="win-ctrl-btn"
+              onClick={() => void toggleMaximizeCurrentWindow()}
+              title="最大化 / 还原"
+            >
+              &#9633;
+            </button>
+            <button
+              className="win-ctrl-btn win-close"
+              onClick={() => void closeCurrentWindow()}
+              title="关闭"
+            >
+              &#10005;
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );
