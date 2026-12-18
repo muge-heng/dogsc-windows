@@ -412,16 +412,22 @@ pub fn start_native_capture(
 
     cmd.args([
         "-y",
+        "-use_wallclock_as_timestamps",
+        "1",
+        "-thread_queue_size",
+        "16",
         "-f",
         "rawvideo",
         "-pix_fmt",
         "bgra",
         "-video_size",
         &format!("{}x{}", pipe_w, pipe_h),
-        "-framerate",
-        &fps.to_string(),
         "-i",
         "pipe:0",
+        "-fps_mode",
+        "cfr",
+        "-r",
+        &fps.to_string(),
         "-vf",
         "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v",
@@ -431,7 +437,7 @@ pub fn start_native_capture(
     ]);
 
     if chosen_vcodec == "libx264" {
-        cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "20"]);
+        cmd.args(["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "20", "-threads", "0"]);
     } else if chosen_vcodec == "h264_nvenc" {
         cmd.args(["-preset", "p4", "-cq", "22"]);
     }
@@ -607,6 +613,10 @@ pub fn start_native_capture(
                     .creation_flags(0x08000000);
                 gdi_cmd.args([
                     "-y",
+                    "-use_wallclock_as_timestamps",
+                    "1",
+                    "-thread_queue_size",
+                    "16",
                     "-f",
                     "gdigrab",
                     "-framerate",
@@ -621,6 +631,10 @@ pub fn start_native_capture(
                     &format!("{}x{}", grab_w, grab_h),
                     "-i",
                     "desktop",
+                    "-fps_mode",
+                    "cfr",
+                    "-r",
+                    &fps.to_string(),
                     "-vf",
                     "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                     "-c:v",
@@ -631,6 +645,8 @@ pub fn start_native_capture(
                     "zerolatency",
                     "-crf",
                     "20",
+                    "-threads",
+                    "0",
                     "-pix_fmt",
                     "yuv420p",
                     "-movflags",

@@ -513,6 +513,19 @@ function computePerspectiveQuad(
  * Renders the 3D screen card by projecting every vertical strip directly through
  * upstream `ScreenProjection.project` (X -> Y -> Z Euler + exact cameraDistance).
  */
+let perspectiveBufferCanvas: HTMLCanvasElement | null = null;
+function getPerspectiveBufferCanvas(w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!perspectiveBufferCanvas) perspectiveBufferCanvas = document.createElement('canvas');
+  const cw = Math.max(2, Math.ceil(w));
+  const ch = Math.max(2, Math.ceil(h));
+  if (perspectiveBufferCanvas.width !== cw || perspectiveBufferCanvas.height !== ch) {
+    perspectiveBufferCanvas.width = cw;
+    perspectiveBufferCanvas.height = ch;
+  }
+  return perspectiveBufferCanvas;
+}
+
 function drawPerspectiveCard(
   ctx: CanvasRenderingContext2D,
   cardSurface: HTMLCanvasElement,
@@ -524,15 +537,36 @@ function drawPerspectiveCard(
   pitchRad: number,
   perspective: number
 ) {
-  const slices = 48;
+  const slices = 64;
   const srcSliceW = cardSurface.width / slices;
   const q = computePerspectiveQuad(cardX, cardY, cardW, cardH, yawRad, pitchRad, perspective);
   const halfW = cardW / 2;
   const halfH = cardH / 2;
 
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  // Compute exact projected bounding box so strips are assembled at 100% opacity offscreen.
+  // This completely eliminates vertical overlap stripes whenever ctx.globalAlpha < 1
+  // (e.g. during 轻 3D opening fade-in or velocity motion-blur passes).
+  const minX = Math.floor(Math.min(q.tl.x, q.tr.x, q.br.x, q.bl.x)) - 2;
+  const minY = Math.floor(Math.min(q.tl.y, q.tr.y, q.br.y, q.bl.y)) - 2;
+  const maxX = Math.ceil(Math.max(q.tl.x, q.tr.x, q.br.x, q.bl.x)) + 2;
+  const maxY = Math.ceil(Math.max(q.tl.y, q.tr.y, q.br.y, q.bl.y)) + 2;
+  const bufW = maxX - minX;
+  const bufH = maxY - minY;
+
+  const buf = getPerspectiveBufferCanvas(bufW, bufH);
+  const targetCtx = buf?.getContext('2d') ?? ctx;
+  const useBuf = Boolean(buf && targetCtx !== ctx);
+  const offsetX = useBuf ? -minX : 0;
+  const offsetY = useBuf ? -minY : 0;
+
+  if (useBuf && buf) {
+    targetCtx.clearRect(0, 0, buf.width, buf.height);
+  }
+
+  targetCtx.save();
+  targetCtx.globalAlpha = 1;
+  targetCtx.imageSmoothingEnabled = true;
+  targetCtx.imageSmoothingQuality = 'high';
   for (let i = 0; i < slices; i++) {
     const u0 = i / slices;
     const u1 = (i + 1) / slices;
@@ -548,22 +582,29 @@ function drawPerspectiveCard(
     const dxY = (pBot0.x - pTop0.x) / cardSurface.height;
     const dyY = (pBot0.y - pTop0.y) / cardSurface.height;
 
-    ctx.save();
-    ctx.transform(dxX, dyX, dxY, dyY, pTop0.x, pTop0.y);
-    ctx.drawImage(
+    const overlap = i < slices - 1 ? 0.85 : 0;
+    const drawSrcW = Math.min(srcSliceW + overlap, cardSurface.width - i * srcSliceW);
+
+    targetCtx.save();
+    targetCtx.transform(dxX, dyX, dxY, dyY, pTop0.x + offsetX, pTop0.y + offsetY);
+    targetCtx.drawImage(
       cardSurface,
       i * srcSliceW,
       0,
-      Math.min(srcSliceW + 0.9, cardSurface.width - i * srcSliceW),
+      drawSrcW,
       cardSurface.height,
       0,
       0,
-      srcSliceW + 0.9,
+      drawSrcW,
       cardSurface.height
     );
-    ctx.restore();
+    targetCtx.restore();
   }
-  ctx.restore();
+  targetCtx.restore();
+
+  if (useBuf && buf) {
+    ctx.drawImage(buf, minX, minY);
+  }
 }
 
 export function renderCompositeFrame(
