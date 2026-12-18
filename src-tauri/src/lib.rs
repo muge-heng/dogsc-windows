@@ -156,6 +156,11 @@ fn open_editor_window(
 }
 
 #[tauri::command]
+fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.start_dragging().map_err(|e| format!("窗口拖拽失败: {}", e))
+}
+
+#[tauri::command]
 fn show_recorder_island(app: AppHandle) -> Result<(), String> {
     if let Some(recorder) = app.get_webview_window("recorder") {
         let _ = window_affinity::set_window_capture_exclusion(&recorder, true);
@@ -456,10 +461,10 @@ pub fn run() {
                     let size = monitor.size();
                     let pos = monitor.position();
                     let scale = monitor.scale_factor();
-                    let win_w = (900.0 * scale) as i32;
-                    let win_h = (90.0 * scale) as i32;
-                    let target_x = pos.x + (size.width as i32 - win_w) / 2;
-                    let target_y = pos.y + size.height as i32 - win_h - (68.0 * scale) as i32;
+                    let win_w = (1080.0 * scale) as i32;
+                    let win_h = (86.0 * scale) as i32;
+                    let target_x = (pos.x + (size.width as i32 - win_w) / 2).max(pos.x);
+                    let target_y = (pos.y + size.height as i32 - win_h - (68.0 * scale) as i32).max(pos.y);
                     let _ = recorder.set_position(PhysicalPosition::new(target_x, target_y));
                 }
             }
@@ -527,6 +532,7 @@ pub fn run() {
             extract_audio_waveform,
             detect_audio_silences,
             open_editor_window,
+            start_window_drag,
             show_recorder_island,
             apply_performance_policy,
             get_system_resources,

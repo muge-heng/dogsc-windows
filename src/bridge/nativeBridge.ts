@@ -283,10 +283,28 @@ export async function hideCurrentWindow(): Promise<void> {
   await getCurrentWindow().hide();
 }
 
+let cachedWindowModule: typeof import('@tauri-apps/api/window') | null = null;
+if (typeof window !== 'undefined' && isTauriEnvironment()) {
+  void import('@tauri-apps/api/window')
+    .then((m) => {
+      cachedWindowModule = m;
+    })
+    .catch(() => {});
+}
+
 export async function startDraggingCurrentWindow(): Promise<void> {
   if (!isTauriEnvironment()) return;
-  const { getCurrentWindow } = await import('@tauri-apps/api/window');
-  await getCurrentWindow().startDragging();
+  try {
+    const mod = cachedWindowModule ?? (await import('@tauri-apps/api/window'));
+    cachedWindowModule = mod;
+    await mod.getCurrentWindow().startDragging();
+  } catch {
+    try {
+      await tauriInvoke('start_window_drag');
+    } catch {
+      // ignore drag failure
+    }
+  }
 }
 
 export async function applyNativePerformancePolicy(config: PerformanceConfig): Promise<void> {

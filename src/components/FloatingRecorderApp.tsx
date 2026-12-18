@@ -198,7 +198,8 @@ export const FloatingRecorderApp: React.FC = () => {
       setStatus('recording');
     } catch (err) {
       await stopWebcamCapture();
-      setErrorMsg(err instanceof Error ? err.message : '无法启动 WGC 原生录制');
+      const detail = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err || '');
+      setErrorMsg(detail || '无法启动 WGC 原生录制');
       setStatus('idle');
     }
   };
@@ -256,7 +257,8 @@ export const FloatingRecorderApp: React.FC = () => {
       setStatus('idle');
       await openEditorWindow(payload);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '保存录制失败');
+      const detail = typeof err === 'string' ? err : err instanceof Error ? err.message : String(err || '');
+      setErrorMsg(detail || '保存录制失败');
       setStatus('idle');
     }
   };
@@ -264,23 +266,40 @@ export const FloatingRecorderApp: React.FC = () => {
   startRef.current = handleStart;
   stopRef.current = handleStop;
 
+  const handleDragMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, select, option, input, textarea')) return;
+    e.preventDefault();
+    void startDraggingCurrentWindow();
+  };
+
   return (
     <div
       className="desktop-island-root"
-      onMouseDown={(e) => {
-        const tag = (e.target as HTMLElement).tagName;
-        if (tag !== 'BUTTON' && tag !== 'SELECT' && tag !== 'OPTION') {
-          void startDraggingCurrentWindow();
-        }
-      }}
+      data-tauri-drag-region
+      onMouseDown={handleDragMouseDown}
     >
-      <div className="desktop-island-pill">
+      <div className="desktop-island-pill" data-tauri-drag-region>
         <div
           className="island-drag-grip"
-          title="按住拖动悬浮录制条"
-          onMouseDown={() => void startDraggingCurrentWindow()}
+          data-tauri-drag-region
+          title="按住此处或空白区域拖动悬浮录制条"
         >
-          <img src="/app-icon.png" alt="DogSC" style={{ width: 20, height: 20, borderRadius: 5 }} />
+          <svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true">
+            <circle cx="3" cy="3" r="1.25" />
+            <circle cx="7" cy="3" r="1.25" />
+            <circle cx="3" cy="8" r="1.25" />
+            <circle cx="7" cy="8" r="1.25" />
+            <circle cx="3" cy="13" r="1.25" />
+            <circle cx="7" cy="13" r="1.25" />
+          </svg>
+          <img
+            src="/app-icon.png"
+            alt="DogSC"
+            draggable={false}
+            style={{ width: 20, height: 20, borderRadius: 5, pointerEvents: 'none' }}
+          />
         </div>
 
         {status === 'countdown' ? (

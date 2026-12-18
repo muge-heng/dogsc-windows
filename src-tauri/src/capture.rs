@@ -133,6 +133,7 @@ impl windows_capture::capture::GraphicsCaptureApiHandler for WgcPipeHandler {
 pub struct ActiveRecordingSession {
     #[cfg(target_os = "windows")]
     wgc_control: Option<windows_capture::capture::CaptureControl<WgcPipeHandler, String>>,
+    is_gdigrab: bool,
     pacer_stop: Arc<AtomicBool>,
     pacer_handle: Option<JoinHandle<()>>,
     ffmpeg_child: Child,
@@ -489,6 +490,10 @@ pub fn start_native_capture(
         let _ = ffmpeg_stdin.flush();
     });
 
+    let mut is_gdigrab = false;
+    let mut active_pacer_handle = Some(pacer_handle);
+    let mut active_ffmpeg_child = child;
+
     #[cfg(target_os = "windows")]
     let wgc_control = {
         use windows_capture::capture::GraphicsCaptureApiHandler;
@@ -499,55 +504,145 @@ pub fn start_native_capture(
         };
         use windows_capture::window::Window;
 
-        let min_interval = Duration::from_micros((1_000_000 / fps as u64).saturating_sub(1500));
-        let flags = WgcPipeFlags {
+        let make_flags = || WgcPipeFlags {
             latest_frame: Arc::clone(&latest_frame),
             expected_bytes,
             crop: crop_rect,
         };
 
-        let update_setting = MinimumUpdateIntervalSettings::Custom(min_interval);
-
-        if src.kind == "window" {
-            let win = Window::from_name(&src.name)
+        // Tier 1: Preferred WGC (WithoutCursor + WithoutBorder + Default interval).
+        // Avoid MinimumUpdateIntervalSettings::Custom which fails on many Win11 builds/drivers;
+        // our CFR pacer thread already paces frames cleanly at exact target FPS.
+        // Tier 2: Compatible WGC (Default cursor + Default border) if Tier 1 is rejected.
+        let wgc_attempt: Result<
+            windows_capture::capture::CaptureControl<WgcPipeHandler, String>,
+            String,
+        > = if src.kind == "window" {
+            let win1 = Window::from_name(&src.name)
                 .or_else(|_| Window::from_contains_name(&src.name))
                 .map_err(|e| format!("WGC 无法捕获窗口「{}」: {}", src.name, e))?;
-            let settings = Settings::new(
-                win,
+            let tier1 = Settings::new(
+                win1,
                 CursorCaptureSettings::WithoutCursor,
                 DrawBorderSettings::WithoutBorder,
                 SecondaryWindowSettings::Default,
-                update_setting,
+                MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
-                flags,
+                make_flags(),
             );
-            Some(
-                WgcPipeHandler::start_free_threaded(settings)
-                    .map_err(|e| format!("启动 WGC 窗口采集失败: {}", e))?,
-            )
+            WgcPipeHandler::start_free_threaded(tier1).or_else(|e1| {
+                let win2 = Window::from_name(&src.name)
+                    .or_else(|_| Window::from_contains_name(&src.name))
+                    .map_err(|e2| format!("WGC 窗口采集失败 ({} / {})", e1, e2))?;
+                let tier2 = Settings::new(
+                    win2,
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::Default,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Default,
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    make_flags(),
+                );
+                WgcPipeHandler::start_free_threaded(tier2)
+                    .map_err(|e2| format!("启动 WGC 窗口采集失败 ({} / {})", e1, e2))
+            })
         } else {
-            let mon = if src.kind == "area" {
-                Monitor::primary()
-            } else {
-                Monitor::from_index(src.monitor_index.max(1)).or_else(|_| Monitor::primary())
-            }
-            .map_err(|e| format!("WGC 无法定位显示器: {}", e))?;
-
-            let settings = Settings::new(
-                mon,
+            let resolve_mon = || {
+                if src.kind == "area" {
+                    Monitor::primary()
+                } else {
+                    Monitor::from_index(src.monitor_index.max(1)).or_else(|_| Monitor::primary())
+                }
+            };
+            let mon1 = resolve_mon().map_err(|e| format!("WGC 无法定位显示器: {}", e))?;
+            let tier1 = Settings::new(
+                mon1,
                 CursorCaptureSettings::WithoutCursor,
                 DrawBorderSettings::WithoutBorder,
                 SecondaryWindowSettings::Default,
-                update_setting,
+                MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
-                flags,
+                make_flags(),
             );
-            Some(
-                WgcPipeHandler::start_free_threaded(settings)
-                    .map_err(|e| format!("启动 WGC 显示器采集失败: {}", e))?,
-            )
+            WgcPipeHandler::start_free_threaded(tier1).or_else(|e1| {
+                let mon2 = resolve_mon()
+                    .map_err(|e2| format!("WGC 显示器采集失败 ({} / {})", e1, e2))?;
+                let tier2 = Settings::new(
+                    mon2,
+                    CursorCaptureSettings::Default,
+                    DrawBorderSettings::Default,
+                    SecondaryWindowSettings::Default,
+                    MinimumUpdateIntervalSettings::Default,
+                    DirtyRegionSettings::Default,
+                    ColorFormat::Bgra8,
+                    make_flags(),
+                );
+                WgcPipeHandler::start_free_threaded(tier2)
+                    .map_err(|e2| format!("启动 WGC 显示器采集失败 ({} / {})", e1, e2))
+            })
+        };
+
+        match wgc_attempt {
+            Ok(ctrl) => Some(ctrl),
+            Err(wgc_err) => {
+                // Clean up unused rawvideo pacer & FFmpeg before falling back to FFmpeg gdigrab
+                pacer_stop.store(true, Ordering::Relaxed);
+                if let Some(h) = active_pacer_handle.take() {
+                    let _ = h.join();
+                }
+                let _ = active_ffmpeg_child.kill();
+                let _ = active_ffmpeg_child.wait();
+
+                // Tier 3: Bulletproof native FFmpeg gdigrab capture (works even when WGC is blocked by hybrid GPU / driver)
+                let grab_w = ((pipe_w / 2) * 2).max(64);
+                let grab_h = ((pipe_h / 2) * 2).max(64);
+                let mut gdi_cmd = Command::new(&ffmpeg);
+                gdi_cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x08000000);
+                gdi_cmd.args([
+                    "-y",
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &fps.to_string(),
+                    "-draw_mouse",
+                    "0",
+                    "-offset_x",
+                    &src.x.to_string(),
+                    "-offset_y",
+                    &src.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", grab_w, grab_h),
+                    "-i",
+                    "desktop",
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-crf",
+                    "20",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    raw_video_path.to_str().unwrap_or("tmp.mp4"),
+                ]);
+                active_ffmpeg_child = gdi_cmd.spawn().map_err(|e| {
+                    format!("WGC ({}) 与 GDI 回退录制均启动失败: {}", wgc_err, e)
+                })?;
+                is_gdigrab = true;
+                None
+            }
         }
     };
 
@@ -567,9 +662,10 @@ pub fn start_native_capture(
     Ok(ActiveRecordingSession {
         #[cfg(target_os = "windows")]
         wgc_control,
+        is_gdigrab,
         pacer_stop,
-        pacer_handle: Some(pacer_handle),
-        ffmpeg_child: child,
+        pacer_handle: active_pacer_handle,
+        ffmpeg_child: active_ffmpeg_child,
         audio_handle,
         pointer_recorder,
         ffmpeg_path: ffmpeg,
@@ -594,6 +690,15 @@ pub fn stop_native_capture(
     session.pacer_stop.store(true, Ordering::Relaxed);
     if let Some(h) = session.pacer_handle.take() {
         let _ = h.join();
+    }
+
+    // If recording used FFmpeg gdigrab fallback, send 'q' to stdin to finalize MP4 cleanly
+    if session.is_gdigrab {
+        if let Some(mut stdin) = session.ffmpeg_child.stdin.take() {
+            let _ = stdin.write_all(b"q
+");
+            let _ = stdin.flush();
+        }
     }
 
     // Stop WASAPI audio streams and flush WAV headers

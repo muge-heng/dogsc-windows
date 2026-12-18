@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DogSC",
-  "version": "3.4.2",
+  "version": "3.4.3",
   "identifier": "cn.laogou.dogsc.windows",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,8 +15,8 @@
         "label": "recorder",
         "title": "DogSC Recorder",
         "url": "index.html?window=recorder",
-        "width": 900,
-        "height": 90,
+        "width": 1080,
+        "height": 86,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
